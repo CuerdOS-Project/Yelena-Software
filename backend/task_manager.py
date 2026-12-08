@@ -15,6 +15,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from core.i18n import tr
 
 from .models import Package, Task, TaskType, TaskState, PackageSource
+from .op_gate import op_gate
 from . import appimage_backend as _appimage_backend
 from . import flatpak_backend as _flatpak_backend
 try:
@@ -49,6 +50,13 @@ def _notify_applet_update_done() -> None:
 _FINISHED_STATES = (TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED)
 
 
+# Intervalo mínimo entre señales de progreso hacia la GUI. Un instalador que
+# imprime miles de líneas por segundo no debe encolar miles de eventos: la GUI
+# lee el estado real de la tarea (task.read_log), así que basta con avisar a
+# ritmo humano. Los latidos (≤1 s) garantizan que no quede nada rezagado.
+_EMIT_INTERVAL = 0.06
+
+
 class TaskWorker(QThread):
     progress_updated = Signal(str, int, str)   # task_id, percent, status_text
     task_finished    = Signal(str, bool, str)  # task_id, success, message
@@ -75,6 +83,24 @@ class TaskWorker(QThread):
         self._choice = value
         self._choice_event.set()
 
+    def _pump(self, steps) -> None:
+        """Consume el generador del backend emitiendo progreso con límite de ritmo."""
+        task = self.task
+        last = 0.0
+        pending = None
+        for progress, status in steps:
+            task.progress = progress
+            task.status_text = status
+            now = time.monotonic()
+            if now - last >= _EMIT_INTERVAL:
+                self.progress_updated.emit(task.id, progress, status)
+                last = now
+                pending = None
+            else:
+                pending = (progress, status)
+        if pending is not None:
+            self.progress_updated.emit(task.id, *pending)
+
     def run(self):
         task = self.task
         task.state = TaskState.RUNNING
@@ -88,10 +114,7 @@ class TaskWorker(QThread):
                     gen = _local.run_local_reinstall_task(task)
                 else:
                     gen = _local.run_local_task(task)
-                for progress, status in gen:
-                    task.progress = progress
-                    task.status_text = status
-                    self.progress_updated.emit(task.id, progress, status)
+                self._pump(gen)
             except Exception as e:
                 task.state = TaskState.FAILED
                 task.error_message = str(e)
@@ -113,10 +136,7 @@ class TaskWorker(QThread):
             backend = _xbps
 
         try:
-            for progress, status in backend.run_task(task):
-                task.progress = progress
-                task.status_text = status
-                self.progress_updated.emit(task.id, progress, status)
+            self._pump(backend.run_task(task))
         except Exception as e:
             if task.cancel_event.is_set():
                 task.state = TaskState.CANCELLED
@@ -139,7 +159,8 @@ class TaskWorker(QThread):
 class TaskManager(QObject):
     """
     Cola central de tareas.
-    Admite hasta _MAX_CONCURRENT tareas corriendo al mismo tiempo.
+    Ejecuta una sola tarea a la vez, en orden de llegada, y espera mientras
+    una operación de Actualizaciones esté en curso (ver op_gate).
     Nuevas llamadas a submit() siempre se encolan aunque haya tareas activas.
     """
 
@@ -150,17 +171,23 @@ class TaskManager(QObject):
     task_cancelled = Signal(str)            # task_id
     task_removed   = Signal(str)            # task_id (quitada de la lista)
 
-    _MAX_CONCURRENT = 3
+    _MAX_CONCURRENT = 1
+    # Tareas terminadas que se conservan en el historial (cada una retiene su
+    # log); las más antiguas se descartan solas para que la memoria no crezca
+    # sin límite tras días de uso.
+    _MAX_FINISHED_HISTORY = 100
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
         self._tasks:   dict[str, Task]       = {}
         self._workers: dict[str, TaskWorker] = {}
         self._queue:   list[str]             = []
+        op_gate.changed.connect(self._try_start_next)
 
     # Public
 
-    def submit(self, package: Package, task_type: TaskType) -> Task:
+    def submit(self, package: Package, task_type: TaskType,
+               extra_packages: Optional[list[str]] = None) -> Task:
         """
         Encola una nueva tarea. Si hay un slot libre, arranca inmediatamente;
         de lo contrario espera en la cola FIFO.
@@ -170,6 +197,7 @@ class TaskManager(QObject):
             id=str(uuid.uuid4()),
             package=package,
             task_type=task_type,
+            extra_packages=list(extra_packages or []),
         )
         self._tasks[task.id] = task
         self._queue.append(task.id)
@@ -223,11 +251,43 @@ class TaskManager(QObject):
 
     def retry(self, task_id: str) -> Optional[Task]:
         """Vuelve a encolar una tarea terminada (fallida/cancelada/lista)
-        como una tarea nueva con el mismo paquete y tipo."""
+        como una tarea nueva con el mismo paquete y tipo; la anterior se
+        quita de la lista (la nueva pasa a «En curso»)."""
         old = self._tasks.get(task_id)
         if old is None or old.state not in _FINISHED_STATES:
             return None
-        return self.submit(old.package, old.task_type)
+        task = self.submit(old.package, old.task_type, old.extra_packages)
+        self.remove_task(task_id)
+        return task
+
+    def shlib_conflicts(self, task_id: str) -> list[str]:
+        """Paquetes instalados que hicieron fallar la tarea por librerías
+        compartidas; vacío si el fallo fue de otro tipo."""
+        task = self._tasks.get(task_id)
+        if task is None or task.state != TaskState.FAILED:
+            return []
+        task.flush_log()
+        from .xbps_error_handler import dependent_packages, shlib_conflict_packages
+        text = "\n".join(task.log_lines)
+        if task.task_type == TaskType.INSTALL:
+            return shlib_conflict_packages(text)
+        if task.task_type == TaskType.REMOVE:
+            # Otros programas dependen de este: se pueden quitar en la
+            # misma transacción (sin forzar con -f).
+            return dependent_packages(text)
+        return []
+
+    def retry_with_conflicts(self, task_id: str) -> Optional[Task]:
+        """Reintenta la instalación actualizando en la misma transacción los
+        paquetes que causaban el conflicto de librerías."""
+        pkgs = self.shlib_conflicts(task_id)
+        old = self._tasks.get(task_id)
+        if not pkgs or old is None:
+            return None
+        merged = list(dict.fromkeys([*old.extra_packages, *pkgs]))
+        task = self.submit(old.package, old.task_type, merged)
+        self.remove_task(task_id)
+        return task
 
     def get(self, task_id: str) -> Optional[Task]:
         return self._tasks.get(task_id)
@@ -259,15 +319,23 @@ class TaskManager(QObject):
 
     # Internals
 
+    def _prune_history(self) -> None:
+        finished = [t.id for t in self._tasks.values() if t.state in _FINISHED_STATES]
+        for tid in finished[:max(0, len(finished) - self._MAX_FINISHED_HISTORY)]:
+            self.remove_task(tid)
+
     def _try_start_next(self):
-        """Arranca tantas tareas pendientes como slots libres haya."""
+        """Arranca la siguiente tarea pendiente si no hay otra corriendo ni
+        una operación de Actualizaciones en curso."""
         running = sum(1 for w in self._workers.values() if w.isRunning())
-        while running < self._MAX_CONCURRENT and self._queue:
+        while (running < self._MAX_CONCURRENT and self._queue
+               and not op_gate.updates_active):
             task_id = self._queue.pop(0)
             task = self._tasks.get(task_id)
             if task and task.state == TaskState.PENDING:
                 self._start_task(task)
                 running += 1
+        op_gate.set_tasks_active(bool(self.active_tasks))
 
     def _start_task(self, task: Task):
         task.state = TaskState.RUNNING
@@ -277,6 +345,9 @@ class TaskManager(QObject):
         worker.progress_updated.connect(self._on_progress)
         worker.task_finished.connect(self._on_finished)
         worker.choice_requested.connect(self._on_choice_requested)
+        # El worker tiene parent=self: sin esto cada tarea dejaba un QThread
+        # terminado vivo para siempre (fuga lenta en sesiones largas).
+        worker.finished.connect(worker.deleteLater)
         worker.start()
         self.task_started.emit(task.id)
 
@@ -301,6 +372,7 @@ class TaskManager(QObject):
         _t = self._tasks.get(task_id)
         if _t is not None:
             _t.finished_at = time.time()
+            _t.flush_log()
         self.task_completed.emit(task_id, success, message)
 
         # Notificación de escritorio
@@ -335,3 +407,4 @@ class TaskManager(QObject):
 
         # Arrancar siguiente tarea pendiente
         self._try_start_next()
+        self._prune_history()

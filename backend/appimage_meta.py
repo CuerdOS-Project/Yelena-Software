@@ -18,7 +18,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -177,15 +176,38 @@ def fetch(name: str, max_age: Optional[float] = None) -> Optional[dict]:
 
 def fetch_many(names: Iterable[str], max_workers: int = 6, deadline: float = 8.0,
                max_age: Optional[float] = None) -> None:
-    """Resuelve varias apps en paralelo, sin esperar más de ``deadline`` s."""
+    """Resuelve varias apps en paralelo, sin esperar más de ``deadline`` s.
+
+    Usa hilos daemon: si alguno queda colgado en la red no impide que el
+    proceso termine (un ThreadPoolExecutor sí lo haría al salir).
+    """
+    import queue
+    import threading
     pending = [n for n in dict.fromkeys(names) if n and cached(n, max_age) is None]
     if not pending:
         return
-    pool = ThreadPoolExecutor(max_workers=max_workers)
-    try:
-        wait([pool.submit(fetch, name, max_age) for name in pending], timeout=deadline)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    jobs: "queue.Queue[str]" = queue.Queue()
+    for name in pending:
+        jobs.put(name)
+
+    def _work() -> None:
+        while True:
+            try:
+                name = jobs.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fetch(name, max_age)
+            except Exception:
+                pass
+
+    threads = [threading.Thread(target=_work, daemon=True, name="am-meta")
+               for _ in range(min(max_workers, len(pending)))]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + deadline
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
 
 
 def _needs_data(pkg) -> bool:

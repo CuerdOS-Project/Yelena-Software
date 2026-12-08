@@ -6,28 +6,35 @@ import os
 import subprocess
 
 from PySide6.QtCore import (
-    Qt, Signal, Slot, QTimer, QSize, QPoint,
+    Qt, Signal, Slot, QTimer, QSize, QPoint, QEvent,
     QPropertyAnimation, QEasingCurve, QParallelAnimationGroup,
 )
 from PySide6.QtGui import (
     QKeySequence, QShortcut, QIcon, QFont, QFontDatabase, QActionGroup,
+    QPainter, QPalette, QPixmap,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QLabel, QStackedWidget, QLineEdit,
     QFrame, QApplication, QButtonGroup, QPushButton, QGridLayout,
-    QMenu, QMessageBox,
+    QMenu, QMessageBox, QBoxLayout, QSizePolicy,
 )
 
 from backend.task_manager import TaskManager
 from backend.models import Package, PackageSource, TaskType
 
-from .home_page import HomePage
-from .native_widgets import NavButton, StatusDot, CountBadge, STATUS_COLORS, symbolic_icon
+from .home_page import HomePage, CATEGORIES, CATEGORY_ICONS_SVG
+from .native_widgets import (
+    NavButton, StatusDot, CountBadge, STATUS_COLORS, symbolic_icon,
+    slide_visible, fade_in,
+)
 from .theme import semantic_color
 
-from core.i18n import tr
+from core.i18n import tr, tr_category
+from core.svg_icons import svg_icon
 import core.settings as app_settings
+import core.layout as nav_layout
 from backend.update_status import update_status
 
 
@@ -42,6 +49,8 @@ PAGE_SETTINGS  = 6
 PAGE_ABOUT     = 7
 
 _TOTAL_PAGES = 8
+
+QWIDGETSIZE_MAX = 16777215
 
 
 class _MiddleClickNavButton(NavButton):
@@ -164,8 +173,15 @@ def _pt(widget, pt: int) -> None:
 # Main Window
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    # Emitida desde el hilo de auto-sincronización. Una señal se entrega por
+    # cola al hilo de la GUI; QTimer.singleShot desde un hilo Python sin event
+    # loop nunca se dispara (el aviso de "terminó" se perdía y la página de
+    # Actualizaciones quedaba en "buscando" para siempre).
+    _auto_sync_finished = Signal()
+
+    def __init__(self, skip_startup_sync: bool = False):
         super().__init__()
+        self._skip_startup_sync = bool(skip_startup_sync)
         self.setWindowTitle(tr("app_name"))
         self.resize(980, 642)
         self.setMinimumSize(860, 500)
@@ -204,29 +220,28 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        self._header = self._build_header()
-        main_layout.addWidget(self._header)
+        # Ranuras para la barra de navegación: arriba, derecha o inferior.
+        # La cabecera se mueve entre ellas (ver _apply_nav_layout) y la
+        # posición elegida queda guardada en los ajustes.
+        self._nav_slot_top = self._make_nav_slot(QBoxLayout.TopToBottom)
+        main_layout.addWidget(self._nav_slot_top)
 
-        hsep1 = QFrame()
-        hsep1.setObjectName("headerSeparator")
-        hsep1.setFrameShape(QFrame.HLine)
-        hsep1.setFrameShadow(QFrame.Sunken)
-        hsep1.setFixedHeight(1)
-        main_layout.addWidget(hsep1)
+        self._header = self._build_header()
+        self._header_sep = QFrame()
+        self._header_sep.setObjectName("headerSeparator")
+        self._header_sep.setFrameShadow(QFrame.Sunken)
 
         # Fila de búsqueda: ocupa el mismo lugar que la barra de categorías
         # (debajo de las pestañas). Se activa/desactiva con el botón de
         # búsqueda de la cabecera y su comportamiento depende de la página
         # activa (ver _toggle_search_bar / _on_search_changed).
         self._search_bar_row = self._build_search_bar_row()
-        main_layout.addWidget(self._search_bar_row)
 
-        hsep2 = QFrame()
-        hsep2.setObjectName("headerSeparator")
-        hsep2.setFrameShape(QFrame.HLine)
-        hsep2.setFrameShadow(QFrame.Sunken)
-        hsep2.setFixedHeight(1)
-        main_layout.addWidget(hsep2)
+        self._hsep2 = QFrame()
+        self._hsep2.setObjectName("headerSeparator")
+        self._hsep2.setFrameShape(QFrame.HLine)
+        self._hsep2.setFrameShadow(QFrame.Sunken)
+        self._hsep2.setFixedHeight(1)
 
         self._stack = QStackedWidget()
         self._stack.setObjectName("pagesStack")
@@ -239,12 +254,37 @@ class MainWindow(QMainWindow):
             self._stack.addWidget(ph)
 
         content_widget = QWidget()
-        QVBoxLayout(content_widget).addWidget(self._stack)
-        content_widget.layout().setContentsMargins(0, 0, 0, 0)
-        content_widget.layout().setSpacing(0)
-        main_layout.addWidget(content_widget, stretch=1)
+        # Columna de contenido: buscador + separador + páginas. Queda entre
+        # las barras laterales, así que el buscador respeta su espacio.
+        content_lay = QVBoxLayout(content_widget)
+        content_lay.setContentsMargins(0, 0, 0, 0)
+        content_lay.setSpacing(0)
+        content_lay.addWidget(self._search_bar_row)
+        content_lay.addWidget(self._hsep2)
+        content_lay.addWidget(self._stack, stretch=1)
+        self._cat_bar = self._build_category_bar()
+        content_lay.addWidget(self._cat_bar)
+
+        body = QWidget()
+        body_lay = QHBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(0)
+        self._nav_slot_left = self._make_nav_slot(QBoxLayout.LeftToRight)
+        body_lay.addWidget(self._nav_slot_left)
+        body_lay.addWidget(content_widget, stretch=1)
+        self._nav_slot_right = self._make_nav_slot(QBoxLayout.LeftToRight)
+        body_lay.addWidget(self._nav_slot_right)
+        main_layout.addWidget(body, stretch=1)
+
+        self._nav_slot_bottom = self._make_nav_slot(QBoxLayout.TopToBottom)
+        main_layout.addWidget(self._nav_slot_bottom)
+
+        # Posición y etiquetas guardadas (arriba / derecha / inferior).
+        self._apply_nav_layout()
 
         self._stack.currentChanged.connect(self._sync_search_filters)
+        self._stack.currentChanged.connect(self._sync_category_bar)
+        self._stack.currentChanged.connect(self._on_stack_page_changed)
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)
         QShortcut(QKeySequence("Escape"), self).activated.connect(self._on_escape)
 
@@ -258,8 +298,16 @@ class MainWindow(QMainWindow):
         self._status_timer.timeout.connect(self._refresh_status_dot)
         self._status_timer.start()
 
+        # El botón de la lupa parpadea mientras se comprueban actualizaciones.
+        self._check_blink_on = False
+        self._check_blink_timer = QTimer(self)
+        self._check_blink_timer.setInterval(420)
+        self._check_blink_timer.timeout.connect(self._blink_check_button)
+        self._check_blink_timer.start()
+
         # Sincronizar los repos al iniciar, sin depender de abrir Actualizaciones.
         self._auto_sync_running = False
+        self._auto_sync_finished.connect(self._on_auto_sync_done)
         QTimer.singleShot(1200, self._maybe_auto_sync_repos)
 
     def show_runtime_error(self, details: str = "") -> None:
@@ -285,6 +333,39 @@ class MainWindow(QMainWindow):
         self._build_page(PAGE_EXPLORE)
         self._stack.setCurrentIndex(PAGE_EXPLORE)
         self._sync_nav_selection(PAGE_EXPLORE)
+        if self._should_show_welcome():
+            # Se marca como vista solo cuando el usuario pulsa Empezar u
+            # Omitir (ver WelcomeScreen.finish).
+            self.show_welcome()
+
+    @staticmethod
+    def _should_show_welcome() -> bool:
+        """Solo en el primer arranque del usuario y nunca en sesión live."""
+        if app_settings.get_bool("welcome_shown"):
+            return False
+        from backend.system_detect import is_live_session
+        return not is_live_session()
+
+    # Pantalla de bienvenida (diapositivas al iniciar)
+
+    def show_welcome(self) -> None:
+        """Muestra las diapositivas de bienvenida sobre el contenido."""
+        if getattr(self, "_welcome", None) is not None:
+            return
+        from .welcome_screen import WelcomeScreen
+        central = self.centralWidget()
+        welcome = WelcomeScreen(central)
+        welcome.finished.connect(lambda: setattr(self, "_welcome", None))
+        welcome.setGeometry(central.rect())
+        welcome.show()
+        welcome.raise_()
+        welcome.setFocus()
+        self._welcome = welcome
+        central.installEventFilter(self)
+
+    def _welcome_active(self) -> bool:
+        w = getattr(self, "_welcome", None)
+        return w is not None and w.isVisible()
 
     # Lazy page factory
 
@@ -296,6 +377,11 @@ class MainWindow(QMainWindow):
         page = self._create_page(page_id)
         self._pages[page_id] = page
         self._connect_page_signals(page_id, page)
+        if page_id == PAGE_UPDATES and getattr(self, "_auto_sync_running", False):
+            # La página se construyó con la auto-sincronización ya en curso
+            # (p. ej. abierta desde el applet con --updates): que lo sepa
+            # para no mostrar "al día" antes de tiempo.
+            page.set_external_sync(True)
 
         # Swap placeholder → real page at same stack index
         old = self._placeholders[page_id]
@@ -338,6 +424,7 @@ class MainWindow(QMainWindow):
             page.app_selected.connect(self._open_detail)
             page.explore_shown.connect(self._on_home_explore_shown)
             page.category_opened.connect(self._on_category_opened)
+            page.set_category_tiles_visible(self._cat_mode() == "home")
         elif page_id == PAGE_SEARCH:
             page.app_selected.connect(self._open_detail)
         elif page_id == PAGE_INSTALLED:
@@ -424,10 +511,11 @@ class MainWindow(QMainWindow):
     # Header superior (búsqueda + pestañas + ajustes/acerca de)
 
     def _build_header(self) -> QWidget:
-        header = _HeaderWidget(lambda: None)
+        header = _HeaderWidget(lambda: self._on_header_resized())
         header.setObjectName("headerBar")
 
         layout = QGridLayout(header)
+        self._header_grid = layout
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(6)
         # Tres columnas: los laterales absorben exactamente el mismo espacio
@@ -441,7 +529,20 @@ class MainWindow(QMainWindow):
         # para que el grupo búsqueda + pestañas quede centrado en la ventana.
         left_box = QWidget()
         left_box.setFixedWidth(140)
-        layout.addWidget(left_box, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        self._nav_left_box = left_box
+        left_lay = QHBoxLayout(left_box)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        menu_btn = NavButton()
+        menu_btn.setCheckable(False)
+        menu_btn.setIcon(symbolic_icon("menu"))
+        menu_btn.setIconSize(QSize(16, 16))
+        menu_btn.setFixedSize(32, 32)
+        menu_btn.setToolTip(tr("nav_menu_tooltip"))
+        menu_btn.clicked.connect(self._show_page_menu)
+        left_lay.addWidget(menu_btn, alignment=Qt.AlignLeft | Qt.AlignVCenter)
+        left_lay.addStretch(1)
+        menu_btn.hide()
+        self._menu_btn = menu_btn
 
         search_btn = _MiddleClickNavButton("")
         search_btn.setCheckable(False)
@@ -449,7 +550,7 @@ class MainWindow(QMainWindow):
         search_btn.setIcon(_find_icon(["edit-find-symbolic", "edit-find", "system-search", "search"]))
         search_btn.setIconSize(QSize(16, 16))
         search_btn.setFixedSize(32, 32)
-        search_btn.setToolTip(tr("nav_search_tooltip"))
+        search_btn.setToolTip(tr("nav_search_short"))
         search_btn.clicked.connect(self._toggle_search_bar)
         self._search_toggle_btn = search_btn
 
@@ -457,17 +558,35 @@ class MainWindow(QMainWindow):
         # agrupadas en una sola barra para leerlas y usarlas como un conjunto ---
         tabs_frame = QFrame()
         tabs_frame.setObjectName("tabsBar")
-        tabs_lay = QHBoxLayout(tabs_frame)
+        tabs_lay = QBoxLayout(QBoxLayout.LeftToRight, tabs_frame)
+        self._tabs_lay = tabs_lay
+        self._tabs_frame = tabs_frame
         tabs_lay.setContentsMargins(3, 2, 3, 2)
         tabs_lay.setSpacing(2)
 
+        # Estilo Discover: el campo de búsqueda vive arriba de la barra lateral.
+        side_search = QWidget()
+        self._side_search_host = side_search
+        self._side_search_lay = QHBoxLayout(side_search)
+        self._side_search_lay.setContentsMargins(0, 0, 0, 2)
+        side_search.hide()
+        tabs_lay.addWidget(side_search)
+        # Estilo Ubuntu: título de la app arriba de la barra lateral.
+        side_title = QLabel(self.windowTitle() or "App Center")
+        side_title.setAlignment(Qt.AlignCenter)
+        side_title.setFixedHeight(34)
+        side_title.hide()
+        self._side_title = side_title
+        self._ubuntu_spacer = None
+        tabs_lay.addWidget(side_title)
         tabs_lay.addWidget(search_btn)
         sep = QFrame()
         sep.setFrameShape(QFrame.VLine)
         sep.setFrameShadow(QFrame.Sunken)
         sep.setFixedSize(2, 18)
+        self._tabs_sep = sep
         tabs_lay.addSpacing(3)
-        tabs_lay.addWidget(sep, alignment=Qt.AlignVCenter)
+        tabs_lay.addWidget(sep, alignment=Qt.AlignCenter)
         tabs_lay.addSpacing(3)
 
         self._nav_group = QButtonGroup(self)
@@ -484,6 +603,7 @@ class MainWindow(QMainWindow):
             btn.setFixedWidth(_TAB_WIDTH)
             btn.setFixedHeight(32)
             btn.setIconSize(QSize(16, 16))
+            btn._nav_label = label
             self._nav_group.addButton(btn)
             tabs_lay.addWidget(btn)
             self._nav_buttons[page] = btn
@@ -505,6 +625,15 @@ class MainWindow(QMainWindow):
         )
         installed_btn.clicked.connect(lambda: self._nav_to(PAGE_INSTALLED))
 
+        # Tareas: pestaña propia (solo tareas), junto a las demás del centro.
+        tasks_btn = add_tab(
+            PAGE_TASKS,
+            ["view-list-symbolic", "view-list", "system-run-symbolic", "task-due"],
+            tr("nav_tasks"),
+        )
+        tasks_btn.clicked.connect(self._open_tasks_page)
+        self._tasks_btn = tasks_btn
+
         # Actualizaciones y Tareas son páginas distintas; el botón de Tareas
         # abre su gestor dentro del stack principal.
         self._updates_tasks_label = tr("nav_updates")
@@ -515,36 +644,54 @@ class MainWindow(QMainWindow):
         )
         updates_btn.clicked.connect(self._on_updates_tasks_clicked)
         self._updates_tasks_btn = updates_btn
+        # El contador/punto pueden pasar a dibujarse DENTRO de la tarjeta de
+        # la pestaña cuando hay poco espacio (ver _apply_tab_sizes).
+        updates_btn.installEventFilter(self)
+        # Con "solo la pestaña activa con etiqueta" hay que reajustar al
+        # cambiar de pestaña (se agrupa en el siguiente ciclo de eventos).
+        self._nav_group.buttonToggled.connect(
+            lambda *_: QTimer.singleShot(0, self._apply_tab_sizes))
 
         # Contador de actualizaciones pendientes (con el color del nivel de
         # estado). Con 0 se oculta y queda solo el punto de estado.
+        status_row = QWidget()
+        self._status_row = status_row
+        self._indicators_inside = False
+        self._tab_sig = None
+        status_lay = QHBoxLayout(status_row)
+        status_lay.setContentsMargins(0, 0, 0, 0)
+        status_lay.setSpacing(4)
         self._updates_count_badge = CountBadge()
-        tabs_lay.addWidget(self._updates_count_badge, alignment=Qt.AlignVCenter)
+        status_lay.addWidget(self._updates_count_badge, alignment=Qt.AlignVCenter)
 
         self._updates_status_dot = StatusDot(diameter=9)
         self._updates_status_dot.setToolTip(tr("status_gray_title"))
-        tabs_lay.addWidget(self._updates_status_dot)
+        status_lay.addWidget(self._updates_status_dot)
+        tabs_lay.addWidget(status_row, alignment=Qt.AlignCenter)
 
-        layout.addWidget(tabs_frame, 0, 1, Qt.AlignCenter)
+        self._cat_group = QButtonGroup(self)
+        self._cat_group.setExclusive(True)
+        self._cat_sep = QFrame()
+        self._cat_sep.setFrameShadow(QFrame.Sunken)
+        self._cat_buttons: dict[str, NavButton] = {}
+        for cat in CATEGORIES[1:]:
+            btn = NavButton()
+            btn.setCheckable(True)
+            btn.setIcon(self._category_icon(cat))
+            btn._nav_label = tr_category(cat)
+            btn.clicked.connect(lambda _c=False, c=cat: self._open_category(c))
+            self._cat_group.addButton(btn)
+            self._cat_buttons[cat] = btn
 
         # --- Derecha: Tareas / Ajustes (ventana aparte) / Acerca de ---
         right_box = QWidget()
         right_box.setFixedWidth(140)
-        right_lay = QHBoxLayout(right_box)
+        right_lay = QBoxLayout(QBoxLayout.LeftToRight, right_box)
+        self._right_lay = right_lay
+        self._nav_right_box = right_box
         right_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.setSpacing(4)
         right_lay.addStretch(1)
-
-        tasks_btn = _nav_button(
-            ["view-list-symbolic", "view-list", "system-run-symbolic", "task-due"],
-            tr("nav_tasks"),
-            icon_only=True,
-        )
-        tasks_btn.setCheckable(True)
-        tasks_btn.setFixedSize(32, 32)
-        tasks_btn.setIconSize(QSize(16, 16))
-        tasks_btn.clicked.connect(self._open_tasks_page)
-        self._tasks_btn = tasks_btn
 
         options_btn = _nav_button(
             ["preferences-other-symbolic", "view-more-symbolic", "open-menu-symbolic", "view-list-symbolic"],
@@ -552,7 +699,9 @@ class MainWindow(QMainWindow):
             icon_only=True,
         )
         if options_btn.icon().isNull():
-            options_btn.setText("⋯")
+            options_btn.setIcon(svg_icon(
+                "more", 16,
+                QApplication.palette().color(QPalette.ButtonText).name()))
         options_btn.setAccessibleName(tr("nav_options_tooltip"))
         options_btn.setObjectName("catalogOptionsButton")
         options_btn.setCheckable(True)
@@ -581,12 +730,22 @@ class MainWindow(QMainWindow):
         about_btn.setFixedSize(32, 32)
         about_btn.setIconSize(QSize(16, 16))
         about_btn.clicked.connect(lambda: self._nav_to(PAGE_ABOUT))
+        self._about_btn = about_btn
 
-        right_lay.addWidget(tasks_btn)
+        # Menú "hamburguesa" (estilos GNOME y COSMIC): Ajustes y Acerca de.
+        app_menu_btn = NavButton()
+        app_menu_btn.setCheckable(False)
+        app_menu_btn.setIcon(symbolic_icon("menu"))
+        app_menu_btn.setIconSize(QSize(16, 16))
+        app_menu_btn.setFixedSize(32, 32)
+        app_menu_btn.setToolTip(tr("nav_menu_tooltip"))
+        app_menu_btn.clicked.connect(self._show_app_menu)
+        app_menu_btn.hide()
+        self._app_menu_btn = app_menu_btn
+
         right_lay.addWidget(options_btn)
         right_lay.addWidget(settings_btn)
         right_lay.addWidget(about_btn)
-        layout.addWidget(right_box, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
 
         # Ajustes ya no es una "página" (abre ventana aparte): solo Acerca
         # de participa del resaltado de navegación.
@@ -596,7 +755,977 @@ class MainWindow(QMainWindow):
 
         self._nav_pages = [PAGE_EXPLORE, PAGE_INSTALLED, PAGE_UPDATES]
 
+        # Clic derecho sobre la barra: cambiar posición y etiquetas.
+        header.setContextMenuPolicy(Qt.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._show_nav_context_menu)
+
         return header
+
+    # Posición / etiquetas de la barra de navegación
+
+    @staticmethod
+    def _make_nav_slot(direction) -> QWidget:
+        slot = QWidget()
+        lay = QBoxLayout(direction, slot)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        return slot
+
+    @staticmethod
+    def _nav_position() -> str:
+        pos = app_settings.get("nav_position", "top")
+        return pos if pos in ("top", "left", "right", "bottom") else "top"
+
+    _SIDEBAR_STYLES = ("discover", "cosmic", "ubuntu")
+
+    @classmethod
+    def _nav_style(cls) -> str:
+        """Estilo de tienda activo ("discover", "gnome", "cosmic", "ubuntu") o "" si la
+        posición guardada no corresponde a su disposición."""
+        style = app_settings.get("nav_style", "")
+        pos = cls._nav_position()
+        if style in cls._SIDEBAR_STYLES and pos == "left":
+            return style
+        if style == "gnome" and pos == "top":
+            return style
+        return ""
+
+    def _side_btn_w(self) -> int:
+        return 214 if self._nav_style() in self._SIDEBAR_STYLES else 150
+
+    def _search_always(self) -> bool:
+        """COSMIC: el buscador es una fila fija arriba del contenido."""
+        return self._nav_style() in ("cosmic", "ubuntu")
+
+    def _search_in_side(self) -> bool:
+        return self._nav_style() == "discover"
+
+    def _show_app_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction(self._settings_btn.icon(), tr("nav_settings"), self._open_settings_dialog)
+        menu.addAction(self._about_btn.icon(), tr("nav_about"), lambda: self._nav_to(PAGE_ABOUT))
+        menu.exec(self._app_menu_btn.mapToGlobal(QPoint(0, self._app_menu_btn.height())))
+
+    def _place_search_edit(self, style: str) -> None:
+        """Discover mueve el campo de búsqueda a la barra lateral; en el resto
+        vuelve a la fila de búsqueda del contenido."""
+        want_side = style == "discover"
+        if want_side == getattr(self, "_edit_in_side", False):
+            return
+        self._edit_in_side = want_side
+        edit = self._search_edit
+        if want_side:
+            self._search_inner_lay.removeWidget(edit)
+            edit.setMinimumWidth(0)
+            edit.setMaximumWidth(QWIDGETSIZE_MAX)
+            edit.setClearButtonEnabled(True)
+            self._side_search_lay.addWidget(edit)
+        else:
+            self._side_search_lay.removeWidget(edit)
+            edit.setMinimumWidth(320)
+            edit.setMaximumWidth(460)
+            edit.setClearButtonEnabled(False)
+            self._search_inner_lay.insertWidget(0, edit)
+        edit.show()
+        self._side_search_host.setVisible(want_side)
+        if want_side:
+            self._side_search_host.setFixedWidth(self._side_btn_w())
+
+    def _apply_nav_style(self, style: str) -> None:
+        """Coloca buscador, menú, Ajustes y Acerca de según el estilo."""
+        tabs, right = self._tabs_lay, self._right_lay
+        left = self._nav_left_box.layout()
+        for w in (self._app_menu_btn, self._settings_btn, self._about_btn):
+            tabs.removeWidget(w)
+            right.removeWidget(w)
+        left.removeWidget(self._search_toggle_btn)
+        tabs.removeWidget(self._search_toggle_btn)
+        tabs.removeWidget(self._side_title)
+        self._side_title.setVisible(style == "ubuntu")
+        if style == "ubuntu":
+            self._side_title.setFixedWidth(self._side_btn_w())
+            tabs.insertWidget(0, self._side_title)
+
+        if style == "gnome":
+            left.insertWidget(0, self._search_toggle_btn, alignment=Qt.AlignLeft | Qt.AlignVCenter)
+            right.addWidget(self._app_menu_btn)
+            self._settings_btn.hide()
+            self._about_btn.hide()
+            self._app_menu_btn.show()
+        else:
+            tabs.insertWidget(max(tabs.indexOf(self._side_search_host),
+                                  tabs.indexOf(self._side_title)) + 1, self._search_toggle_btn)
+            if style == "cosmic":
+                tabs.insertWidget(0, self._app_menu_btn, alignment=Qt.AlignLeft)
+                self._settings_btn.hide()
+                self._about_btn.hide()
+                self._app_menu_btn.show()
+            elif style in ("discover", "ubuntu"):
+                # Ajustes y Acerca de van con las páginas, antes de las categorías.
+                tabs.addWidget(self._settings_btn, alignment=Qt.AlignCenter)
+                tabs.addWidget(self._about_btn, alignment=Qt.AlignCenter)
+                self._settings_btn.show()
+                self._about_btn.show()
+                self._app_menu_btn.hide()
+            else:
+                right.addWidget(self._settings_btn)
+                right.addWidget(self._about_btn)
+                self._settings_btn.show()
+                self._about_btn.show()
+                self._app_menu_btn.hide()
+
+        self._place_search_edit(style)
+        if style != "discover":
+            self._search_edit.setMaximumWidth(640 if style in ("cosmic", "ubuntu") else 460)
+        always = style in ("cosmic", "ubuntu")
+        self._search_close_btn.setVisible(not always)
+        if always:
+            slide_visible(self._search_bar_row, True, animate=False)
+        elif getattr(self, "_search_was_always", False):
+            slide_visible(self._search_bar_row, False, animate=False)
+        self._search_was_always = always
+        pad = style in self._SIDEBAR_STYLES
+        for btn in (*self._nav_buttons.values(), *self._cat_buttons.values(),
+                    self._settings_btn, self._about_btn, self._search_toggle_btn):
+            if btn._left_pad != pad:
+                btn._left_pad = pad
+                btn._w_target = None
+
+    CAT_MODES = ("home", "nav", "bottom")
+
+    @classmethod
+    def _cat_mode(cls) -> str:
+        mode = app_settings.get("cat_nav_mode", "home")
+        return mode if mode in cls.CAT_MODES else "home"
+
+    @staticmethod
+    def _category_icon(cat: str) -> QIcon:
+        color = QApplication.palette().color(QPalette.WindowText).name()
+        svg = CATEGORY_ICONS_SVG.get(cat, "").replace("#FFFFFF", color)
+        renderer = QSvgRenderer(bytearray(svg, encoding="utf-8"))
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.transparent)
+        painter = QPainter(pm)
+        renderer.render(painter)
+        painter.end()
+        return QIcon(pm)
+
+    def _build_category_bar(self) -> QWidget:
+        bar = QWidget()
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        sep = QFrame()
+        sep.setObjectName("headerSeparator")
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        sep.setFixedHeight(1)
+        outer.addWidget(sep)
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 4, 8, 4)
+        row.setSpacing(4)
+        outer.addLayout(row)
+        self._cat_bar_lay = row
+        bar.hide()
+        bar.installEventFilter(self)
+        self._cat_bar_icons_shown = None
+        return bar
+
+    def _apply_category_mode(self) -> None:
+        mode = self._cat_mode()
+        vertical = self._nav_position() in ("left", "right")
+        scale = self._nav_scale()
+        spacer = getattr(self, "_ubuntu_spacer", None)
+        if spacer is not None:
+            self._tabs_lay.removeItem(spacer)
+            self._ubuntu_spacer = None
+        self._tabs_lay.removeWidget(self._cat_sep)
+        self._cat_sep.hide()
+        for btn in self._cat_buttons.values():
+            self._tabs_lay.removeWidget(btn)
+            self._cat_bar_lay.removeWidget(btn)
+            btn.hide()
+
+        if mode == "nav":
+            if vertical:
+                self._cat_sep.setFrameShape(QFrame.HLine)
+                self._cat_sep.setFixedSize(
+                    self._side_btn_w() - 14 if self._nav_style() else 18, 2)
+            else:
+                self._cat_sep.setFrameShape(QFrame.VLine)
+                self._cat_sep.setFixedSize(2, 18)
+            cosmic = self._nav_style() in ("cosmic", "ubuntu")
+            insert_at = (self._tabs_lay.indexOf(self._nav_buttons[PAGE_EXPLORE]) + 1
+                         if cosmic else -1)
+            if not cosmic:
+                self._tabs_lay.addWidget(self._cat_sep, alignment=Qt.AlignCenter)
+                self._cat_sep.show()
+            for btn in self._cat_buttons.values():
+                # Aparecen deslizándose desde ancho 0 (ver _apply_cat_sizes).
+                btn._w_target = None
+                btn.setText("")
+                btn.setFixedSize(0, round(32 * scale))
+                btn.setIconSize(QSize(round(16 * scale), round(16 * scale)))
+                btn._appear = True
+                if insert_at >= 0:
+                    # COSMIC: las categorías van entre Explorar y el resto.
+                    self._tabs_lay.insertWidget(insert_at, btn, alignment=Qt.AlignCenter)
+                    insert_at += 1
+                else:
+                    self._tabs_lay.addWidget(btn, alignment=Qt.AlignCenter)
+                btn.show()
+            if self._nav_style() == "ubuntu" and insert_at >= 0:
+                # Ubuntu: Instaladas / Tareas / Actualizaciones / Ajustes /
+                # Acerca de quedan fijos abajo, separados de las categorías.
+                from PySide6.QtWidgets import QSpacerItem
+                self._ubuntu_spacer = QSpacerItem(0, 8, QSizePolicy.Minimum, QSizePolicy.Expanding)
+                self._tabs_lay.insertItem(insert_at, self._ubuntu_spacer)
+        elif mode == "bottom":
+            for btn in self._cat_buttons.values():
+                btn._w_target = None
+                btn.setMinimumWidth(0)
+                btn.setMaximumWidth(QWIDGETSIZE_MAX)
+                btn.setFixedHeight(32)
+                btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                btn.setIconSize(QSize(16, 16))
+                self._cat_bar_lay.addWidget(btn)
+                btn.show()
+            self._cat_bar_icons_shown = None
+            self._apply_cat_bar_labels()
+
+        home = self._pages[PAGE_EXPLORE]
+        if home is not None:
+            home.set_category_tiles_visible(mode == "home")
+        self._sync_category_bar()
+
+    def _cat_bar_icon_only(self) -> bool:
+        mode = app_settings.get("cat_bar_icons", "off")
+        if mode == "auto":
+            return self._cat_bar.width() < len(self._cat_buttons) * 112
+        return mode == "on"
+
+    def _apply_cat_bar_labels(self) -> None:
+        if self._cat_mode() != "bottom":
+            return
+        icons = self._cat_bar_icon_only()
+        # Con etiquetas activas y poco sitio ("auto"), solo la categoría
+        # abierta conserva su etiqueta.
+        only_current = (icons and app_settings.get_bool("nav_labels")
+                        and app_settings.get("cat_bar_icons", "off") == "auto")
+        checked = self._cat_group.checkedButton() if only_current else None
+        state = (icons, checked)
+        if state == self._cat_bar_icons_shown:
+            return
+        self._cat_bar_icons_shown = state
+        for btn in self._cat_buttons.values():
+            show_text = (not icons) or (only_current and btn is checked)
+            btn.setText(f"  {btn._nav_label}" if show_text else "")
+            btn.setToolTip("" if show_text else btn._nav_label)
+
+    def _plan_cats(self, vertical: bool, scale: float) -> dict:
+        """{categoria: (texto, ancho)} de los botones de categoría en la barra.
+        En barra compacta con etiquetas solo la categoría abierta lleva texto."""
+        side = round(36 * scale)
+        plan = {}
+        if vertical:
+            labeled = self._labels_on()
+            for cat, btn in self._cat_buttons.items():
+                plan[cat] = ((f"  {btn._nav_label}" if labeled else ""),
+                             self._side_btn_w() if labeled else side)
+            return plan
+        compact = self._compact_labels()
+        checked = self._cat_group.checkedButton()
+        for cat, btn in self._cat_buttons.items():
+            if compact and btn is checked:
+                plan[cat] = (f"  {btn._nav_label}",
+                             min(170, self._tab_natural_width(btn)))
+            else:
+                plan[cat] = ("", side)
+        return plan
+
+    def _cat_nav_extra(self, scale: float) -> int:
+        if self._cat_mode() != "nav":
+            return 0
+        plan = self._plan_cats(False, scale)
+        return sum(w + 2 for _t, w in plan.values()) + 8
+
+    def _on_stack_page_changed(self, _index: int) -> None:
+        """Aparición suave de la página al cambiar de pestaña."""
+        page = self._stack.currentWidget()
+        if page is not None and self.isVisible():
+            fade_in(page)
+
+    def _sync_category_bar(self, *_args) -> None:
+        slide_visible(
+            self._cat_bar,
+            self._cat_mode() == "bottom" and self._stack.currentIndex() == PAGE_EXPLORE)
+
+    def _sync_category_buttons(self, category: str | None) -> None:
+        self._cat_group.setExclusive(False)
+        for cat, btn in self._cat_buttons.items():
+            btn.setChecked(cat == category)
+        self._cat_group.setExclusive(True)
+        self._apply_cat_bar_labels()
+        if hasattr(self, "_side_w"):
+            QTimer.singleShot(0, self._apply_tab_sizes)
+
+    def _open_category(self, category: str) -> None:
+        self._nav_to(PAGE_EXPLORE)
+        home = self._pages[PAGE_EXPLORE]
+        if home is not None:
+            home.open_category(category)
+            self._on_category_opened(category)
+
+    def _nav_order(self) -> list[int]:
+        try:
+            saved = [int(x) for x in app_settings.get("nav_order", "").split(",") if x]
+        except ValueError:
+            saved = []
+        order = [p for p in saved if p in self._nav_buttons]
+        return order + [p for p in self._nav_buttons if p not in order]
+
+    def _apply_nav_order(self) -> None:
+        lay = self._tabs_lay
+        lay.removeWidget(self._status_row)
+        for btn in self._nav_buttons.values():
+            lay.removeWidget(btn)
+        index = lay.indexOf(self._tabs_sep) + 2
+        for page in self._nav_order():
+            lay.insertWidget(index, self._nav_buttons[page], alignment=Qt.AlignCenter)
+            index += 1
+            if page == PAGE_UPDATES:
+                lay.insertWidget(index, self._status_row, alignment=Qt.AlignCenter)
+                index += 1
+
+    def move_nav_tab(self, page: int, step: int) -> None:
+        order = self._nav_order()
+        i = order.index(page)
+        j = i + step
+        if not 0 <= j < len(order):
+            return
+        order[i], order[j] = order[j], order[i]
+        app_settings.set_value("nav_order", ",".join(str(p) for p in order))
+        app_settings.save()
+        self._apply_nav_layout()
+
+    def _tab_at(self, pos) -> int | None:
+        widget = self._header.childAt(pos)
+        while widget is not None and widget is not self._header:
+            for page, btn in self._nav_buttons.items():
+                if widget is btn:
+                    return page
+            widget = widget.parentWidget()
+        return None
+
+    NAV_SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)
+
+    def _nav_align(self) -> str:
+        if self._nav_position() in ("left", "right") or self._menu_mode():
+            return "center"
+        return "left" if app_settings.get("nav_align", "center") in ("left", "right") else "center"
+
+    def _menu_mode(self) -> bool:
+        return (app_settings.get_bool("nav_menu")
+                and self._nav_position() in ("top", "bottom"))
+
+    def _labels_on(self) -> bool:
+        if not app_settings.get_bool("nav_labels"):
+            return False
+        if self._nav_position() in ("left", "right"):
+            return True
+        return not self._menu_mode() and app_settings.get("nav_align", "center") not in ("left", "right")
+
+    def _compact_labels(self) -> bool:
+        """Barra compacta (alineada a la izquierda) con etiquetas activas:
+        solo la pestaña (o categoría) activa muestra su etiqueta; el resto
+        queda como icono para ahorrar espacio."""
+        return (app_settings.get_bool("nav_labels")
+                and self._nav_position() in ("top", "bottom")
+                and self._nav_align() == "left")
+
+    def _nav_scale(self) -> float:
+        """Escala de la barra (1x–2x). Solo vale sin etiquetas: con
+        etiquetas activas la barra vuelve siempre a 1x."""
+        if self._labels_on() or self._compact_labels():
+            return 1.0
+        try:
+            value = float(app_settings.get("nav_scale", "1"))
+        except ValueError:
+            return 1.0
+        return value if value in self.NAV_SCALES else 1.0
+
+    def _apply_nav_layout(self) -> None:
+        """Coloca la barra arriba, a la derecha o abajo y ajusta sus
+        etiquetas: de lado se apila en vertical; sin etiquetas solo iconos."""
+        pos = self._nav_position()
+        vertical = pos in ("left", "right")
+        show_labels = self._labels_on()
+        scale = self._nav_scale()
+        side_w = reserve = 0
+        self._apply_nav_order()
+        style = self._nav_style()
+        self._apply_nav_style(style)
+
+        # 1) Mover cabecera + separador a la ranura que corresponde.
+        for slot in (self._nav_slot_top, self._nav_slot_left,
+                     self._nav_slot_right, self._nav_slot_bottom):
+            lay = slot.layout()
+            lay.removeWidget(self._header)
+            lay.removeWidget(self._header_sep)
+        slot = {"top": self._nav_slot_top, "left": self._nav_slot_left,
+                "right": self._nav_slot_right,
+                "bottom": self._nav_slot_bottom}[pos]
+        lay = slot.layout()
+        if pos == "top":
+            lay.addWidget(self._header)
+            lay.addWidget(self._header_sep)
+        elif pos in ("bottom", "right"):
+            lay.addWidget(self._header_sep)
+            lay.addWidget(self._header)
+        else:  # left
+            lay.addWidget(self._header)
+            lay.addWidget(self._header_sep)
+        if vertical:
+            self._header_sep.setFrameShape(QFrame.VLine)
+            self._header_sep.setMinimumSize(1, 0)
+            self._header_sep.setMaximumSize(1, QWIDGETSIZE_MAX)
+        else:
+            self._header_sep.setFrameShape(QFrame.HLine)
+            self._header_sep.setMinimumSize(0, 1)
+            self._header_sep.setMaximumSize(QWIDGETSIZE_MAX, 1)
+        self._hsep2.setVisible(pos == "top")
+        self._header.setSizePolicy(
+            QSizePolicy.Preferred if vertical else QSizePolicy.Expanding,
+            QSizePolicy.Expanding if vertical else QSizePolicy.Preferred,
+        )
+
+        # 2) Reordenar el contenido de la cabecera.
+        grid = self._header_grid
+        for w in (self._nav_left_box, self._tabs_frame, self._nav_right_box):
+            grid.removeWidget(w)
+        for i in range(3):
+            grid.setColumnStretch(i, 0)
+            grid.setRowStretch(i, 0)
+        if vertical:
+            grid.setContentsMargins(4, 8, 4, 8)
+            self._nav_left_box.hide()
+            self._menu_btn.hide()
+            self._nav_right_box.setMinimumWidth(0)
+            self._nav_right_box.setMaximumWidth(QWIDGETSIZE_MAX)
+            if style == "ubuntu":
+                # El marco ocupa toda la altura para fijar los botones al fondo.
+                grid.addWidget(self._tabs_frame, 0, 0, 2, 1, Qt.AlignHCenter)
+                grid.addWidget(self._nav_right_box, 2, 0, Qt.AlignBottom | Qt.AlignHCenter)
+                grid.setRowStretch(0, 1)
+            else:
+                grid.addWidget(self._tabs_frame, 0, 0, Qt.AlignTop | Qt.AlignHCenter)
+                grid.addWidget(self._nav_right_box, 2, 0, Qt.AlignBottom | Qt.AlignHCenter)
+                grid.setRowStretch(1, 1)
+        else:
+            grid.setContentsMargins(8, 4, 8, 4)
+            btn_side = round(32 * scale)
+            natural = int(4 * btn_side + 3 * 4 + 8)
+            self._menu_btn.setFixedSize(btn_side, btn_side)
+            self._menu_btn.setIconSize(QSize(round(16 * scale), round(16 * scale)))
+            if self._nav_align() == "left":
+                side_w = reserve = natural
+                self._nav_left_box.hide()
+                self._menu_btn.hide()
+                self._nav_right_box.setFixedWidth(side_w)
+                grid.addWidget(self._tabs_frame, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
+                grid.addWidget(self._nav_right_box, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
+                grid.setColumnStretch(1, 1)
+            else:
+                menu = self._menu_mode()
+                side_w = natural if menu else max(140, natural)
+                reserve = 2 * side_w
+                self._nav_left_box.show()
+                self._menu_btn.setVisible(menu)
+                self._nav_right_box.setFixedWidth(side_w)
+                self._nav_left_box.setFixedWidth(side_w)
+                grid.addWidget(self._nav_left_box, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
+                grid.addWidget(self._tabs_frame, 0, 1, Qt.AlignCenter)
+                grid.addWidget(self._nav_right_box, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
+                grid.setColumnStretch(0, 1)
+                grid.setColumnStretch(2, 1)
+        self._nav_right_box.show()
+
+        direction = QBoxLayout.TopToBottom if vertical else QBoxLayout.LeftToRight
+        self._tabs_lay.setDirection(direction)
+        self._right_lay.setDirection(direction)
+        self._tabs_lay.setAlignment(Qt.AlignCenter)
+        if vertical:
+            self._tabs_sep.setFrameShape(QFrame.HLine)
+            self._tabs_sep.setFixedSize(
+                self._side_btn_w() - 14 if self._nav_style() else 18, 2)
+        else:
+            self._tabs_sep.setFrameShape(QFrame.VLine)
+            self._tabs_sep.setFixedSize(2, 18)
+
+        # 3) Etiquetas visibles u ocultas (solo iconos) y ancho de cada
+        #    pestaña según los ajustes y el espacio disponible.
+        self._side_w = 0 if vertical else side_w
+        self._side_reserve = reserve
+        self._apply_category_mode()
+        self.setMinimumSize(*((320, 480) if self._menu_mode() else (860, 500)))
+        self._tab_sig = None
+        self._apply_tab_sizes()
+        self._refresh_side_buttons()
+        # Centrar los botones sueltos (lupa/comprobar, pestañas y acciones)
+        # sobre el eje de la barra: en vertical quedan en el centro aunque
+        # midan distinto ancho.
+        for btn in (self._search_toggle_btn, *self._nav_buttons.values()):
+            self._tabs_lay.setAlignment(btn, Qt.AlignCenter)
+        for btn in (self._options_btn, self._settings_btn, self._about_btn):
+            self._right_lay.setAlignment(btn, Qt.AlignCenter)
+        if getattr(self, "_checking_state", False):
+            self._sync_checking_texts()
+        self._header.updateGeometry()
+
+    # --- Adaptación de las pestañas al espacio disponible ---------------
+
+    _TAB_PAD = 34          # margen interno del botón + hueco icono/texto
+    _TAB_MAX = 154         # ancho "cómodo" de una pestaña con etiqueta
+    _TABS_FIXED = 66       # marco + lupa + separador + huecos de la barra
+
+    def _tab_natural_width(self, btn) -> int:
+        """Ancho mínimo para que icono + etiqueta se lean enteros."""
+        fm = btn.fontMetrics()
+        label = getattr(btn, "_nav_label", "")
+        has_icon = not btn.icon().isNull()
+        w = fm.horizontalAdvance(f"  {label}" if has_icon else label)
+        if has_icon:
+            w += btn.iconSize().width()
+        return w + self._TAB_PAD
+
+    def _tab_badge_extra(self) -> int:
+        """Ancho extra que necesita la pestaña Actualizaciones con etiqueta
+        para que el contador (esquina superior derecha) no pise el texto."""
+        if self._updates_count_badge.count() <= 0:
+            return 0
+        return 2 * max(0, 34 - self._TAB_PAD // 2)
+
+    def _tabs_available_width(self) -> int:
+        grid = self._header_grid
+        m = grid.contentsMargins()
+        return (self._header.width() - m.left() - m.right()
+                - self._side_reserve - 2 * grid.spacing())
+
+    def _plan_tabs(self, vertical: bool, show_labels: bool, scale: float):
+        """Devuelve (modo, {pagina: (con_etiqueta, ancho)}).
+
+        Modos: "full" (todas con etiqueta, ancho fijo), "fit" (todas con
+        etiqueta ajustadas a su texto), "current" (solo la activa con
+        etiqueta, el resto solo icono) e "icons" (solo iconos)."""
+        icon_w = round(36 * scale)
+        items = list(self._nav_buttons.items())
+        has_icon = {p: not b.icon().isNull() for p, b in items}
+
+        def plan(labeled_pred, width_of):
+            return {p: (labeled_pred(p), width_of(p)) for p, _ in items}
+
+        if vertical:
+            if show_labels:
+                return "full", plan(lambda p: True, lambda p: self._side_btn_w())
+            return "icons", plan(lambda p: not has_icon[p], lambda p: icon_w)
+        if not show_labels and not self._compact_labels():
+            return "icons", plan(lambda p: not has_icon[p], lambda p: icon_w)
+
+        avail = self._tabs_available_width()
+        fixed = (self._TABS_FIXED + self._cat_nav_extra(scale)
+                 + self._search_label_extra())
+        updates_extra = self._tab_badge_extra()
+        if self._compact_labels():
+            # Barra compacta: solo la pestaña activa lleva etiqueta.
+            current = next((p for p, b in items if b.isChecked()), None)
+            if current is not None and has_icon[current]:
+                n = min(self._TAB_MAX, self._tab_natural_width(self._nav_buttons[current]))
+                if current == PAGE_UPDATES:
+                    n += updates_extra
+                if fixed + n + icon_w * (len(items) - 1) <= avail:
+                    return "current", plan(
+                        lambda p: p == current or not has_icon[p],
+                        lambda p: n if p == current else icon_w)
+            return "icons", plan(lambda p: not has_icon[p], lambda p: icon_w)
+        # Con todo el espacio, el contador va fuera de la tarjeta (a su lado).
+        outside = 36 + 4 if self._updates_count_badge.count() > 0 else 11 + 4
+        if fixed + outside + len(items) * self._TAB_MAX <= avail:
+            return "full", plan(lambda p: True, lambda p: self._TAB_MAX)
+
+        need = {}
+        for p, b in items:
+            n = min(self._TAB_MAX, self._tab_natural_width(b))
+            if p == PAGE_UPDATES:
+                n += updates_extra
+            need[p] = n
+        uniform = max(need.values())
+        if fixed + len(items) * uniform <= avail:
+            return "fit", plan(lambda p: True, lambda p: uniform)
+        if fixed + sum(need.values()) <= avail:
+            return "fit", plan(lambda p: True, lambda p: need[p])
+
+        current = next((p for p, b in items if b.isChecked()), None)
+        if current is not None and has_icon[current]:
+            total = fixed + need[current] + icon_w * (len(items) - 1)
+            if total <= avail:
+                return "current", plan(
+                    lambda p: p == current or not has_icon[p],
+                    lambda p: need[p] if p == current else icon_w)
+        return "icons", plan(lambda p: not has_icon[p], lambda p: icon_w)
+
+    def _apply_tab_sizes(self) -> None:
+        """Aplica texto/ancho a las pestañas y coloca el contador de
+        actualizaciones: fuera con espacio de sobra, dentro de la tarjeta
+        cuando falta."""
+        if not hasattr(self, "_side_w") or not hasattr(self, "_nav_buttons"):
+            return
+        pos = self._nav_position()
+        vertical = pos in ("left", "right")
+        show_labels = self._labels_on()
+        scale = self._nav_scale()
+        mode, plan = self._plan_tabs(vertical, show_labels, scale)
+        fit = self._visible_tab_count(scale)
+
+        cat_plan = self._plan_cats(vertical, scale) if self._cat_mode() == "nav" else {}
+        sig = (mode, tuple(sorted((p, v) for p, v in plan.items())),
+               scale, vertical, fit, tuple(sorted(cat_plan.items())),
+               self._search_label_extra())
+        if sig == self._tab_sig:
+            return
+        self._tab_sig = sig
+
+        for page, btn in self._nav_buttons.items():
+            labeled, width = plan[page]
+            label = getattr(btn, "_nav_label", "")
+            has_icon = not btn.icon().isNull()
+            btn.animate_to(
+                width, ((f"  {label}" if has_icon else label) if labeled else ""))
+            btn.setFixedHeight(round(32 * scale))
+            btn.setIconSize(QSize(round(16 * scale), round(16 * scale)))
+            if page != PAGE_UPDATES or not getattr(self, "_checking_state", False):
+                btn.setToolTip(self._tab_tooltip(btn))
+
+        self._apply_cat_sizes(cat_plan, scale)
+        for i, page in enumerate(self._nav_order()):
+            self._nav_buttons[page].setVisible(i < fit)
+        self._tabs_sep.setVisible(fit > 0 and self._nav_style() not in (*self._SIDEBAR_STYLES, "gnome"))
+        self._place_indicators(inside=(mode != "full") or self._nav_style() in self._SIDEBAR_STYLES)
+        self._header.updateGeometry()
+
+    def _apply_cat_sizes(self, plan: dict, scale: float) -> None:
+        """Aplica texto/ancho (animados) a los botones de categoría de la barra."""
+        for cat, (text, width) in plan.items():
+            btn = self._cat_buttons[cat]
+            from_zero = getattr(btn, "_appear", False)
+            btn._appear = False
+            btn.setFixedHeight(round(32 * scale))
+            btn.setIconSize(QSize(round(16 * scale), round(16 * scale)))
+            btn.setToolTip("" if text else btn._nav_label)
+            btn.animate_to(width, text, from_width=0 if from_zero else None)
+
+    def _search_btn_labeled(self) -> bool:
+        """En barra compacta con etiquetas, la lupa muestra su palabra
+        ("Buscar" / "Comprobar") mientras está activa."""
+        if not self._compact_labels():
+            return False
+        row = getattr(self, "_search_bar_row", None)
+        if row is not None and getattr(row, "_slide_shown", row.isVisible()):
+            return True
+        return (self._stack.currentIndex() == PAGE_UPDATES
+                and getattr(self, "_checking_state", False))
+
+    def _search_label_text(self) -> str:
+        btn = self._search_toggle_btn
+        label = getattr(btn, "_action_label", None) or tr("nav_search_short")
+        return f"  {label}" if not btn.icon().isNull() else label
+
+    def _search_label_width(self) -> int:
+        btn = self._search_toggle_btn
+        fm = btn.fontMetrics()
+        return fm.horizontalAdvance(self._search_label_text()) + btn.iconSize().width() + self._TAB_PAD
+
+    def _search_label_extra(self) -> int:
+        if not self._search_btn_labeled():
+            return 0
+        return max(0, self._search_label_width() - 32)
+
+    def _visible_tab_count(self, scale: float) -> int:
+        total = len(self._nav_buttons)
+        if not self._menu_mode():
+            return total
+        room = self._tabs_available_width() - self._TABS_FIXED
+        return max(0, min(total, room // (round(36 * scale) + 2)))
+
+    def _show_page_menu(self) -> None:
+        menu = QMenu(self)
+        search = menu.addAction(self._search_toggle_btn.icon(), tr("nav_search_short"))
+        search.triggered.connect(self._search_toggle_btn.click)
+        for page in self._nav_order():
+            btn = self._nav_buttons[page]
+            act = menu.addAction(btn.icon(), btn._nav_label)
+            act.setCheckable(True)
+            act.setChecked(btn.isChecked())
+            act.triggered.connect(btn.click)
+        menu.addSeparator()
+        menu.addAction(self._settings_btn.icon(), tr("nav_settings"), self._open_settings_dialog)
+        menu.addAction(self._about_btn.icon(), tr("nav_about"), lambda: self._nav_to(PAGE_ABOUT))
+        menu.exec(self._menu_btn.mapToGlobal(QPoint(0, self._menu_btn.height())))
+
+    def _tab_tooltip(self, btn) -> str:
+        """Con etiqueta visible no hace falta tooltip; solo icono lleva el
+        nombre (y el nº de actualizaciones en esa pestaña)."""
+        if btn.text().strip():
+            return ""
+        label = getattr(btn, "_nav_label", "")
+        if btn is getattr(self, "_updates_tasks_btn", None):
+            n = self._updates_count_badge.count()
+            if n > 0:
+                return f"{label} ({n})"
+        return label
+
+    def _place_indicators(self, inside: bool) -> None:
+        """Mueve contador y punto de estado dentro del botón Actualizaciones
+        (superpuestos, en su esquina) o de vuelta a la fila junto a él."""
+        btn = self._updates_tasks_btn
+        badge, dot = self._updates_count_badge, self._updates_status_dot
+        if inside != self._indicators_inside:
+            self._indicators_inside = inside
+            lay = self._status_row.layout()
+            for w in (badge, dot):
+                visible = not w.isHidden()
+                w.setParent(btn if inside else self._status_row)
+                w.setAttribute(Qt.WA_TransparentForMouseEvents, inside)
+                w.setVisible(visible)
+            if not inside:
+                lay.addWidget(badge, alignment=Qt.AlignVCenter)
+                lay.addWidget(dot)
+            self._status_row.setVisible(not inside)
+        badge.set_compact(inside)
+        self._reposition_indicators()
+
+    def _reposition_indicators(self) -> None:
+        if not getattr(self, "_indicators_inside", False):
+            return
+        btn = self._updates_tasks_btn
+        badge, dot = self._updates_count_badge, self._updates_status_dot
+        width = btn.width()
+        if not badge.isHidden():
+            badge.adjustSize()
+            badge.move(width - badge.width() - 2, 2)
+            badge.raise_()
+        if not dot.isHidden():
+            dot.move(width - dot.width() - 5, 5)
+            dot.raise_()
+
+    def eventFilter(self, obj, event):
+        if (obj is getattr(self, "_cat_bar", None)
+                and event.type() in (QEvent.Resize, QEvent.Show)):
+            self._apply_cat_bar_labels()
+        if (obj is self.centralWidget() and event.type() == QEvent.Resize
+                and getattr(self, "_welcome", None) is not None):
+            self._welcome.setGeometry(obj.rect())
+        if (obj is getattr(self, "_updates_tasks_btn", None)
+                and event.type() in (QEvent.Resize, QEvent.Show)):
+            self._reposition_indicators()
+        return super().eventFilter(obj, event)
+
+    def _on_header_resized(self) -> None:
+        """Al cambiar el ancho de la ventana, reparte el espacio entre las
+        pestañas (solo en barra horizontal con etiquetas)."""
+        if not hasattr(self, "_side_w") or self._side_w <= 0:
+            return
+        self._apply_tab_sizes()
+
+    def _is_checking_updates(self) -> bool:
+        """True solo mientras se comprueba/sincroniza (no al instalar)."""
+        if getattr(self, "_auto_sync_running", False):
+            return True
+        page = self._pages[PAGE_UPDATES]
+        if page is not None:
+            try:
+                return page._process_reason() in ("busy", "external_sync", "check_lock")
+            except Exception:
+                return False
+        return False
+
+    def _blink_check_button(self) -> None:
+        """Mientras se comprueban actualizaciones parpadea el botón de
+        comprobar si se está en Actualizaciones; en otra pestaña parpadea
+        la pestaña Actualizaciones. Fuera de eso, nada parpadea."""
+        search_btn = getattr(self, "_search_toggle_btn", None)
+        tab_btn = self._nav_buttons.get(PAGE_UPDATES)
+        if search_btn is None or tab_btn is None:
+            return
+        checking = self._is_checking_updates()
+        on_updates = self._stack.currentIndex() == PAGE_UPDATES
+        if checking != getattr(self, "_checking_state", None):
+            self._checking_state = checking
+            self._sync_checking_texts()
+        self._check_blink_on = (not self._check_blink_on) if checking else False
+
+        # Botón de comprobar (solo en la pestaña Actualizaciones)
+        if checking and on_updates:
+            search_btn.setCheckable(True)
+            search_btn.setChecked(self._check_blink_on)
+        elif search_btn.isCheckable():
+            search_btn.setChecked(False)
+            search_btn.setCheckable(False)
+
+        # Pestaña Actualizaciones (desde cualquier otra pestaña): atenúa
+        # y restaura el botón sin tocar cuál pestaña está seleccionada.
+        effect = getattr(tab_btn, "_hover_effect", None)
+        if effect is not None:
+            if checking and not on_updates:
+                effect.setOpacity(0.35 if self._check_blink_on else 1.0)
+                self._tab_blinking = True
+            elif getattr(self, "_tab_blinking", False):
+                effect.setOpacity(0.92)
+                self._tab_blinking = False
+
+    def _sync_checking_texts(self) -> None:
+        """Tooltip "Comprobando actualizaciones…" y texto del botón de
+        comprobar mientras corre la comprobación."""
+        tab_btn = self._nav_buttons.get(PAGE_UPDATES)
+        if tab_btn is not None:
+            if getattr(self, "_checking_state", False):
+                tab_btn.setToolTip(tr("nav_checking_tooltip"))
+            else:
+                tab_btn.setToolTip(self._tab_tooltip(tab_btn))
+        self._update_search_btn_icon(self._stack.currentIndex())
+
+    def _side_buttons(self):
+        return [(getattr(self, n, None), k) for n, k in (
+            ("_search_toggle_btn", "nav_search_short"),
+            ("_settings_btn", "nav_settings"),
+            ("_about_btn", "nav_about"),
+        )]
+
+    def _refresh_side_buttons(self) -> None:
+        """Con la barra a un lado y etiquetas activas, los botones de acción
+        (buscar/comprobar, tareas, ajustes, info) llevan una sola palabra;
+        en cualquier otro caso quedan como botones de solo icono."""
+        vertical = self._nav_position() in ("left", "right")
+        labeled = vertical and self._labels_on()
+        scale = self._nav_scale()
+        # En Discover/COSMIC el buscador ya está a la vista: la lupa solo
+        # aparece en Actualizaciones, donde hace de "comprobar".
+        if self._nav_style() in self._SIDEBAR_STYLES:
+            self._search_toggle_btn.setVisible(self._stack.currentIndex() == PAGE_UPDATES)
+        else:
+            self._search_toggle_btn.setVisible(True)
+        for btn, key in self._side_buttons():
+            if btn is None:
+                continue
+            label = getattr(btn, "_action_label", None) or tr(key)
+            if btn is self._search_toggle_btn and not vertical and self._compact_labels():
+                if self._search_btn_labeled():
+                    btn.animate_to(self._search_label_width(), self._search_label_text())
+                else:
+                    btn.animate_to(32, "")
+                btn.setFixedHeight(32)
+                btn.setIconSize(QSize(16, 16))
+                continue
+            if labeled:
+                btn.setFixedSize(self._side_btn_w(), 32)
+                btn._put_text(f"  {label}" if not btn.icon().isNull() else label,
+                              self._side_btn_w())
+            else:
+                btn._w_target = None
+                btn.setText("")
+                side = round(32 * scale)
+                btn.setFixedSize(side, side)
+            btn.setIconSize(QSize(round(16 * scale), round(16 * scale)))
+
+    @Slot(QPoint)
+    def _show_nav_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        tab = self._tab_at(pos)
+        if tab is not None:
+            order = self._nav_order()
+            vertical = self._nav_position() in ("left", "right")
+            back = menu.addAction(tr("nav_move_up" if vertical else "nav_move_left"))
+            back.setEnabled(order.index(tab) > 0)
+            back.triggered.connect(lambda _c=False: self.move_nav_tab(tab, -1))
+            forward = menu.addAction(tr("nav_move_down" if vertical else "nav_move_right"))
+            forward.setEnabled(order.index(tab) < len(order) - 1)
+            forward.triggered.connect(lambda _c=False: self.move_nav_tab(tab, 1))
+            menu.addSeparator()
+        pos_menu = menu.addMenu(tr("settings_nav_position"))
+        group = QActionGroup(pos_menu)
+        group.setExclusive(True)
+        current = self._nav_position()
+        for key in ("top", "left", "right", "bottom"):
+            act = pos_menu.addAction(tr(f"settings_nav_pos_{key}"))
+            act.setCheckable(True)
+            act.setChecked(key == current)
+            group.addAction(act)
+            act.triggered.connect(lambda _c=False, k=key: self.set_nav_layout(position=k))
+        preset_menu = menu.addMenu(tr("settings_layout_preset"))
+        pgroup = QActionGroup(preset_menu)
+        pgroup.setExclusive(True)
+        active = nav_layout.detect()
+        for name in nav_layout.PRESET_ORDER:
+            act = preset_menu.addAction(tr(f"layout_preset_{name}"))
+            act.setCheckable(True)
+            act.setChecked(name == active)
+            pgroup.addAction(act)
+            act.triggered.connect(lambda _c=False, n=name: self.set_preset(n))
+        if self._nav_position() in ("top", "bottom") and not self._menu_mode():
+            align = menu.addAction(tr("settings_nav_align_left"))
+            align.setCheckable(True)
+            align.setChecked(self._nav_align() == "left")
+            align.toggled.connect(
+                lambda on: self.set_nav_layout(align="left" if on else "center"))
+        cat_menu = menu.addMenu(tr("settings_cat_mode"))
+        cgroup = QActionGroup(cat_menu)
+        cgroup.setExclusive(True)
+        for key in self.CAT_MODES:
+            act = cat_menu.addAction(tr(f"settings_cat_mode_{key}"))
+            act.setCheckable(True)
+            act.setChecked(key == self._cat_mode())
+            cgroup.addAction(act)
+            act.triggered.connect(lambda _c=False, k=key: self.set_cat_mode(k))
+        labels = menu.addAction(tr("settings_nav_show_labels"))
+        labels.setCheckable(True)
+        labels.setChecked(app_settings.get_bool("nav_labels"))
+        labels.toggled.connect(lambda on: self.set_nav_layout(labels=on))
+        scale_menu = menu.addMenu(tr("settings_nav_scale"))
+        scale_menu.setEnabled(not (self._labels_on() or self._compact_labels()))
+        sgroup = QActionGroup(scale_menu)
+        sgroup.setExclusive(True)
+        cur_scale = self._nav_scale()
+        for sc in self.NAV_SCALES:
+            act = scale_menu.addAction(f"{sc:g}x")
+            act.setCheckable(True)
+            act.setChecked(sc == cur_scale)
+            sgroup.addAction(act)
+            act.triggered.connect(lambda _c=False, v=sc: self.set_nav_layout(scale=v))
+        menu.exec(self._header.mapToGlobal(pos))
+
+    def set_cat_mode(self, mode: str) -> None:
+        nav_layout.apply({"cat_nav_mode": mode})
+        self._apply_nav_layout()
+
+    def set_preset(self, name: str) -> None:
+        nav_layout.apply(nav_layout.PRESETS[name])
+        self._apply_nav_layout()
+
+    def set_nav_layout(self, position: str | None = None, labels: bool | None = None,
+                       scale: float | None = None, align: str | None = None) -> None:
+        """Cambia y guarda posición, etiquetas, alineación y escala de la barra."""
+        values = {}
+        if position is not None:
+            values["nav_position"] = position
+        if labels is not None:
+            values["nav_labels"] = labels
+        if align is not None:
+            values["nav_align"] = align
+        if values:
+            nav_layout.apply(values)
+        if scale is not None:
+            app_settings.set_value("nav_scale", f"{scale:g}")
+            app_settings.save()
+        self._apply_nav_layout()
 
     @staticmethod
     def _add_combo_actions(menu: QMenu, combo) -> None:
@@ -667,7 +1796,7 @@ class MainWindow(QMainWindow):
         page = self._stack.currentIndex() if hasattr(self, "_stack") else PAGE_EXPLORE
         search_row_open = (
             hasattr(self, "_search_bar_row")
-            and not self._search_bar_row.isHidden()
+            and self._search_bar_shown()
         )
         visible = page == PAGE_SEARCH or (
             search_row_open and page == PAGE_EXPLORE
@@ -698,6 +1827,7 @@ class MainWindow(QMainWindow):
 
         inner = QWidget()
         inner_lay = QHBoxLayout(inner)
+        self._search_inner_lay = inner_lay
         inner_lay.setContentsMargins(0, 0, 0, 0)
         inner_lay.setSpacing(8)
 
@@ -720,6 +1850,7 @@ class MainWindow(QMainWindow):
         inner_lay.addWidget(self._search_filters_host)
 
         close_btn = NavButton("")
+        self._search_close_btn = close_btn
         close_btn.setCheckable(False)
         close_btn.setIcon(_find_icon(["window-close-symbolic", "window-close"]))
         close_btn.setFixedSize(28, 28)
@@ -742,7 +1873,8 @@ class MainWindow(QMainWindow):
             return
         if current != PAGE_EXPLORE:
             self._nav_to(PAGE_EXPLORE)
-        if self._search_bar_row.isVisible():
+            current = PAGE_EXPLORE
+        if self._search_bar_shown():
             self._search_edit.setFocus()
             self._search_edit.selectAll()
         else:
@@ -769,13 +1901,20 @@ class MainWindow(QMainWindow):
             # En esta pestaña el botón ya no abre una barra de búsqueda:
             # se convirtió por completo en "comprobar actualizaciones"
             # (ver _update_search_btn_icon).
+            if self._is_checking_updates():
+                return  # ya se está comprobando: sin doble verificación
             if self._pages[PAGE_UPDATES] is not None:
                 try:
                     self._pages[PAGE_UPDATES]._refresh_updates()
                 except Exception:
                     pass
             return
-        if self._search_bar_row.isVisible():
+        if current in (PAGE_ABOUT, PAGE_DETAIL):
+            # La búsqueda de apps solo vive en Explorar: desde Acerca de
+            # (o un detalle) la lupa lleva allí y la abre.
+            self._open_repo_search()
+            return
+        if self._search_bar_shown():
             self._close_search_bar()
         else:
             self._open_search_bar()
@@ -787,28 +1926,67 @@ class MainWindow(QMainWindow):
         if page is None:
             return
         if (self._stack.currentIndex() == PAGE_SEARCH
-                and not self._search_bar_row.isHidden()):
+                and self._search_bar_shown()):
             page.attach_filter_bar(self._search_filters_host)
         else:
             page.detach_filter_bar()
 
     def _open_search_bar(self) -> None:
-        self._search_bar_row.setVisible(True)
+        # Recuerda desde qué página se abrió la búsqueda (p. ej. Acerca de)
+        # para volver ahí al cerrarla en vez de saltar siempre a Explorar.
+        origin = self._stack.currentIndex()
+        if origin not in (PAGE_SEARCH, PAGE_DETAIL):
+            self._search_origin = origin
+        if self._search_always() or self._search_in_side():
+            self._search_edit.setFocus()
+            self._search_edit.selectAll()
+            return
+        slide_visible(self._search_bar_row, True)
         self._sync_search_filters()
+        self._refresh_search_label()
         self._sync_catalog_options_visibility()
         self._search_edit.clear()
         self._search_edit.setFocus()
 
+    def _hide_search_row(self, animate: bool = True) -> None:
+        if self._search_always():
+            return
+        slide_visible(self._search_bar_row, False, animate=animate)
+
+    def _search_active(self) -> bool:
+        if self._search_in_side():
+            return bool(self._search_edit.text())
+        return self._search_bar_shown()
+
+    def _search_bar_shown(self) -> bool:
+        if self._search_always():
+            return True
+        if self._search_in_side():
+            return False
+        row = self._search_bar_row
+        return bool(getattr(row, "_slide_shown", row.isVisible()))
+
+    def _refresh_search_label(self) -> None:
+        """Reajusta etiqueta de la lupa y pestañas (barra compacta)."""
+        if hasattr(self, "_side_w"):
+            self._refresh_side_buttons()
+            QTimer.singleShot(0, self._apply_tab_sizes)
+
     def _close_search_bar(self) -> None:
-        self._search_bar_row.setVisible(False)
+        self._hide_search_row()
+        self._refresh_search_label()
         self._sync_search_filters()
         self._sync_catalog_options_visibility()
         self._search_edit.clear()
         current = self._stack.currentIndex()
         if current == PAGE_SEARCH:
-            # Volver a Explorar si estábamos viendo resultados de búsqueda.
-            self._nav_to(PAGE_EXPLORE)
-            current = PAGE_EXPLORE
+            # Volver a la página desde la que se abrió la búsqueda (Explorar
+            # por defecto) si estábamos viendo resultados.
+            target = getattr(self, "_search_origin", PAGE_EXPLORE)
+            if target not in (PAGE_EXPLORE, PAGE_ABOUT, PAGE_TASKS):
+                target = PAGE_EXPLORE
+            self._nav_to(target)
+            current = target
         if current == PAGE_INSTALLED and self._pages[PAGE_INSTALLED] is not None:
             try:
                 self._pages[PAGE_INSTALLED]._on_search_changed("")
@@ -822,13 +2000,19 @@ class MainWindow(QMainWindow):
         función de búsqueda. Los filtros están en el nuevo botón de opciones."""
         if page == PAGE_UPDATES:
             self._search_toggle_btn.setIcon(self._search_btn_icon(True))
-            self._search_toggle_btn.setToolTip(tr("applet_check_now"))
-            if self._search_bar_row.isVisible():
-                self._search_bar_row.setVisible(False)
+            checking = getattr(self, "_checking_state", False)
+            self._search_toggle_btn.setToolTip(
+                tr("nav_checking_tooltip") if checking else tr("applet_check_now"))
+            self._search_toggle_btn._action_label = (
+                tr("nav_checking_short") if checking else tr("nav_check_short"))
+            if self._search_bar_shown():
+                self._hide_search_row()
                 self._search_edit.clear()
         else:
             self._search_toggle_btn.setIcon(self._search_btn_icon(False))
-            self._search_toggle_btn.setToolTip(tr("nav_search_tooltip"))
+            self._search_toggle_btn.setToolTip(tr("nav_search_short"))
+            self._search_toggle_btn._action_label = tr("nav_search_short")
+        self._refresh_side_buttons()
 
     # Ajustes: ahora es una ventana/diálogo independiente, no una página
     # dentro del stack.
@@ -849,6 +2033,7 @@ class MainWindow(QMainWindow):
             page = SettingsPage()
             page.language_changed.connect(self._on_language_changed)
             page.sources_changed.connect(self._on_sources_changed)
+            page.layout_changed.connect(self._apply_nav_layout)
             lay.addWidget(page)
 
             # Botón "Cerrar y Aplicar" abajo a la derecha. Los ajustes ya
@@ -917,8 +2102,22 @@ class MainWindow(QMainWindow):
         if not page.select_task(task_id, show_output=True) and attempts < 20:
             QTimer.singleShot(50, lambda tid=task_id, n=attempts + 1: self._focus_appimage_task(tid, n))
 
-    def _on_task_activity_completed(self, _task_id: str, _success: bool, _message: str) -> None:
+    def _on_task_activity_completed(self, task_id: str, success: bool, _message: str) -> None:
         self._refresh_task_activity()
+        if not success and self._task_manager.shlib_conflicts(task_id):
+            QTimer.singleShot(0, lambda: self._warn_update_first(task_id))
+
+    def _warn_update_first(self, task_id: str) -> None:
+        task = self._task_manager.get(task_id)
+        if task is None:
+            return
+        box = QMessageBox(QMessageBox.Warning, "Yelena Software",
+                          tr("install_update_first", name=task.package.name), parent=self)
+        go = box.addButton(tr("install_update_first_go"), QMessageBox.AcceptRole)
+        box.addButton(tr("install_update_first_ok"), QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is go:
+            self._nav_to(PAGE_UPDATES)
 
     @Slot(str)
     def _on_task_cancelled(self, _task_id: str) -> None:
@@ -968,6 +2167,7 @@ class MainWindow(QMainWindow):
     def _sync_nav_selection(self, page: int | None) -> None:
         """Refleja qué página está activa en la navegación superior."""
         nav_page = page
+        self._sync_category_buttons(None)
 
         for p, btn in self._nav_buttons.items():
             btn.setChecked(p == nav_page)
@@ -1003,11 +2203,12 @@ class MainWindow(QMainWindow):
         for btn in self._nav_buttons.values():
             btn.setChecked(False)
         self._nav_group.setExclusive(True)
+        self._sync_category_buttons(category)
 
     @Slot(int)
     def _nav_to(self, page: int):
-        if getattr(self, "_search_bar_row", None) is not None and self._search_bar_row.isVisible():
-            self._search_bar_row.setVisible(False)
+        if getattr(self, "_search_bar_row", None) is not None and self._search_bar_shown():
+            self._hide_search_row()
             self._search_edit.clear()
         self._sync_nav_selection(page)
         self._prev_page = self._stack.currentIndex()
@@ -1086,8 +2287,8 @@ class MainWindow(QMainWindow):
         # La barra de búsqueda no se muestra dentro del detalle del paquete;
         # se recuerda si estaba abierta para restaurarla al volver.
         if self._stack.currentIndex() != PAGE_DETAIL:
-            self._search_row_before_detail = self._search_bar_row.isVisible()
-        self._search_bar_row.setVisible(False)
+            self._search_row_before_detail = self._search_bar_shown()
+        self._hide_search_row(animate=False)
         self._stack.setCurrentIndex(PAGE_DETAIL)
         self._sync_search_filters()
         self._sync_nav_selection(None)
@@ -1095,7 +2296,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _go_back(self):
         if getattr(self, "_search_row_before_detail", False):
-            self._search_bar_row.setVisible(True)
+            slide_visible(self._search_bar_row, True, animate=False)
         self._search_row_before_detail = False
         self._stack.setCurrentIndex(self._prev_page)
         self._sync_search_filters()
@@ -1131,8 +2332,13 @@ class MainWindow(QMainWindow):
             page = self._pages[PAGE_SEARCH]
             if page is not None:
                 page.trigger_search("")
-            self._stack.setCurrentIndex(PAGE_EXPLORE)
-            self._sync_nav_selection(PAGE_EXPLORE)
+            target = getattr(self, "_search_origin", PAGE_EXPLORE)
+            if target not in (PAGE_EXPLORE, PAGE_ABOUT, PAGE_TASKS):
+                target = PAGE_EXPLORE
+            if self._pages[target] is None:
+                target = PAGE_EXPLORE
+            self._stack.setCurrentIndex(target)
+            self._sync_nav_selection(target)
             self._sync_search_filters()
 
     @Slot()
@@ -1155,11 +2361,16 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_escape(self):
-        if self._search_bar_row.isVisible():
+        if self._welcome_active():
+            self._welcome.finish()
+            return
+        if self._search_active():
             self._close_search_bar()
 
     @Slot()
     def _focus_search(self):
+        if self._welcome_active():
+            return
         if self._stack.currentIndex() == PAGE_INSTALLED:
             page = self._pages[PAGE_INSTALLED]
             if page is not None:
@@ -1173,7 +2384,7 @@ class MainWindow(QMainWindow):
         if self._stack.currentIndex() == PAGE_UPDATES:
             self._toggle_search_bar()  # dispara "comprobar actualizaciones"
             return
-        if not self._search_bar_row.isVisible():
+        if not self._search_bar_shown():
             self._open_search_bar()
         else:
             self._search_edit.setFocus()
@@ -1182,6 +2393,11 @@ class MainWindow(QMainWindow):
     # Auto-sync de repos al arrancar
 
     def _maybe_auto_sync_repos(self):
+        # El applet ya está comprobando y comparte su resultado por la caché
+        # y el canal IPC. Repetir la consulta al abrir --updates duplica el
+        # trabajo y puede dejar la vista de carga esperando una segunda tarea.
+        if self._skip_startup_sync:
+            return
         try:
             if not app_settings.get_bool("check_updates_on_startup"):
                 return
@@ -1205,7 +2421,7 @@ class MainWindow(QMainWindow):
                 pass
             finally:
                 self._auto_sync_running = False
-                QTimer.singleShot(0, self._on_auto_sync_done)
+                self._auto_sync_finished.emit()
 
         threading.Thread(target=_thread, daemon=True).start()
 
@@ -1235,6 +2451,8 @@ class MainWindow(QMainWindow):
         if not app_settings.get_bool("show_update_status"):
             self._updates_status_dot.setVisible(False)
             self._updates_count_badge.set_count(0)
+            self._tab_sig = None
+            self._apply_tab_sizes()
             if self._pages[PAGE_UPDATES] is not None:
                 try:
                     self._pages[PAGE_UPDATES].refresh_status_banner()
@@ -1257,6 +2475,11 @@ class MainWindow(QMainWindow):
             status.count, STATUS_COLORS.get(status.level, STATUS_COLORS["gray"]))
         self._updates_count_badge.setToolTip(tooltip)
         self._updates_status_dot.setVisible(status.count <= 0)
+        # El contador cambia de ancho/visibilidad: reajusta pestañas y
+        # reposiciona el indicador dentro de la tarjeta si va superpuesto.
+        self._tab_sig = None
+        self._apply_tab_sizes()
+        self._reposition_indicators()
         # Si la página de Updates ya existe, que también refresque su banner
         if self._pages[PAGE_UPDATES] is not None:
             try:
@@ -1269,6 +2492,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _set_nav_button_label(btn: NavButton, label: str) -> None:
         """Actualiza el texto de una pestaña conservando su icono."""
+        btn._nav_label = label
         if btn.icon().isNull():
             btn.setText(label)
         else:
@@ -1308,6 +2532,7 @@ class MainWindow(QMainWindow):
         page_labels = {
             PAGE_EXPLORE:   tr("nav_explore"),
             PAGE_INSTALLED: tr("nav_installed"),
+            PAGE_TASKS:     tr("nav_tasks"),
         }
         for page, label in page_labels.items():
             btn = self._nav_buttons.get(page)
@@ -1315,6 +2540,10 @@ class MainWindow(QMainWindow):
                 self._set_nav_button_label(btn, label)
 
         self._updates_tasks_label = tr("nav_updates")
+        self._set_nav_button_label(self._nav_buttons[PAGE_UPDATES], self._updates_tasks_label)
+        self._search_toggle_btn._action_label = None
+        self._update_search_btn_icon(self._stack.currentIndex())
+        self._apply_nav_layout()
         try:
             count = len(self._task_manager.active_tasks)
         except Exception:
@@ -1404,23 +2633,27 @@ class MainWindow(QMainWindow):
         return paths
 
     def dragEnterEvent(self, event):
-        if self._dropped_appimage_paths(event):
+        if not self._welcome_active() and self._dropped_appimage_paths(event):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if self._dropped_appimage_paths(event):
+        if not self._welcome_active() and self._dropped_appimage_paths(event):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
-        paths = self._dropped_appimage_paths(event)
+        paths = [] if self._welcome_active() else self._dropped_appimage_paths(event)
         if not paths:
             event.ignore()
             return
         event.acceptProposedAction()
+        self._install_dropped_appimages(paths)
+
+    def _install_dropped_appimages(self, paths: list[str]) -> None:
+        """Abre el asistente de instalación por cada AppImage soltado."""
         from .appimage_wizard import run_appimage_install_wizard
         for path in paths:
             run_appimage_install_wizard(self, self._task_manager, initial_path=path)

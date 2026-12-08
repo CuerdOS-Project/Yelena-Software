@@ -13,14 +13,13 @@ from typing import Iterator, List, Optional
 
 from core.i18n import tr
 from .models import Package, PackageSource, PackageStatus, Task, TaskState, TaskType
-from . import priv_broker
+from . import am_self, priv_broker
 from .process_stream import stream_process
 
 _ICON_LINE_RE = re.compile(r"^Icon=(.+)$", re.MULTILINE)
 _AM_REPOSITORY = "am-FUSION"
 _FPM_EVENT_PREFIX = "FPM_AIMG_EVENT\t"
 _PERCENT_RE = re.compile(r"(?<!\d)(\d{1,3})(?:\.\d+)?\s*%")
-_MAX_TASK_LOG_LINES = 20000
 _SUDO_PROMPT_ERRORS = (
     "sudo: a terminal is required to read the password",
     "sudo: no tty present and no askpass program specified",
@@ -90,6 +89,7 @@ def _task_process_environment(is_am_package: bool):
         return
     with _pkexec_sudo_environment() as env:
         process_env = env if env is not None else os.environ.copy()
+        process_env.setdefault("TERM", "xterm-256color")
         process_env["FPM_AIMG_EVENTS"] = "1"
         yield process_env
 
@@ -97,6 +97,13 @@ def _task_process_environment(is_am_package: bool):
 def fpm_path() -> Optional[str]:
     """Resuelve el ejecutable FPM que expone el subcomando aimg."""
     return shutil.which("fpm")
+
+
+def _fpm_environment() -> dict[str, str]:
+    """Entorno para llamadas FPM no interactivas iniciadas desde la GUI."""
+    env = os.environ.copy()
+    env.setdefault("TERM", "xterm-256color")
+    return env
 
 
 def is_available() -> bool:
@@ -210,6 +217,7 @@ def list_installed() -> List[Package]:
             timeout=15,
             check=False,
             close_fds=True,
+            env=_fpm_environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -253,11 +261,19 @@ def get_updates() -> Optional[list[dict]]:
             "repo": _AM_REPOSITORY,
             "icon_name": _display_am_name(name),
         })
+    am_update = am_self.pending_update()
+    if am_update:
+        updates.append(am_update)
     return updates
 
 
 def update_command(name: str) -> Optional[list[str]]:
-    """argv de `fpm aimg update` para una app am-FUSION (sin shell)."""
+    """argv de `fpm aimg update` para una app am-FUSION (sin shell).
+
+    El nombre reservado de AM actualiza el propio gestor con `appman -s`.
+    """
+    if name == am_self.AM_UPDATE_NAME:
+        return am_self.update_command()
     binary = fpm_path()
     if not binary or not name:
         return None
@@ -282,6 +298,7 @@ def am_fusion_status() -> dict[str, bool]:
             timeout=15,
             check=False,
             close_fds=True,
+            env=_fpm_environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return {"available": False, "enabled": False}
@@ -311,6 +328,7 @@ def am_info(name: str) -> dict[str, str]:
             [binary, "aimg", "info", "--repo", _AM_REPOSITORY, name],
             capture_output=True, text=True, timeout=20, check=False, close_fds=True,
             stdin=subprocess.DEVNULL,
+            env=_fpm_environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -320,9 +338,16 @@ def am_info(name: str) -> dict[str, str]:
     lines = [line for line in lines if line.strip()][:40]
     if not lines:
         return {}
-    text = "\n".join(lines)[:2000]
-    match = _URL_RE.search(text)
-    return {"text": text, "website": match.group(0).rstrip(".,") if match else ""}
+    raw = "\n".join(lines)[:2000]
+    match = _URL_RE.search(raw)
+    return {"text": clean_am_info(raw),
+            "website": match.group(0).rstrip(".,") if match else ""}
+
+
+def clean_am_info(text: str) -> str:
+    """Descripción de la ficha de `aimg info` en un solo párrafo."""
+    from .text_clean import clean_description
+    return " ".join(clean_description(text).split())
 
 
 def install_am_fusion_events() -> Iterator[tuple[str, object]]:
@@ -379,6 +404,7 @@ def uninstall_am_fusion() -> tuple[bool, str]:
             [binary, "aimg", "repo", "disable", _AM_REPOSITORY],
             capture_output=True, text=True, timeout=30, check=False, close_fds=True,
             stdin=subprocess.DEVNULL,
+            env=_fpm_environment(),
         )
     except (OSError, subprocess.SubprocessError) as error:
         return False, str(error)
@@ -452,9 +478,8 @@ def _ask_variant(ask, lines: list[str]) -> Optional[str]:
 
 
 def _record_output(task: Task, line: str) -> None:
-    task.log_lines.append(line)
-    if len(task.log_lines) > _MAX_TASK_LOG_LINES:
-        del task.log_lines[:-_MAX_TASK_LOG_LINES]
+    # Registro acotado y thread-safe; colapsa barras de progreso (ver Task.add_log).
+    task.add_log(line)
 
 
 def run_task(task: Task) -> Iterator[tuple[int, str]]:
@@ -546,6 +571,9 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
                         yield (task.progress, status)
                         continue
                     attempt_lines.append(line)
+                    if len(attempt_lines) > 600:
+                        # Solo interesan el menú de variantes y los errores de sudo
+                        del attempt_lines[:300]
                     _record_output(task, line)
                     match = _PERCENT_RE.search(line)
                     if match:
@@ -590,6 +618,7 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
             pass
     else:
         task.state = TaskState.FAILED
+        task.flush_log()
         task.error_message = "\n".join(task.log_lines[-5:]) or f"FPM terminó con código {exit_code}"
         task.progress_indeterminate = False
         if sudo_failed:

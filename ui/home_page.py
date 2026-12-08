@@ -20,7 +20,7 @@ from .icon_widget import AppIconWidget, _IconDownloadThread, _ACTIVE_ICON_THREAD
 from .native_widgets import (
     BadgeLabel, CardFrame, FeaturedBannerFrame, ChipNavButton,
     MultilineElideLabel, BackButton, animate_grid_reflow,
-    CategoryTileButton, CategoryPill, attach_hover_lift,
+    CategoryTileButton, CategoryPill, CategoryHero, SmoothScrollArea, attach_hover_lift,
 )
 from core.i18n import tr, tr_category, get_current_language
 from core.catalog import rank_home_apps
@@ -696,7 +696,7 @@ class HomePage(QWidget):
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
 
-        self._scroll = QScrollArea()
+        self._scroll = SmoothScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -775,19 +775,14 @@ class HomePage(QWidget):
         self._cat_back_btn.clicked.connect(self._show_explore)
         cat_header_lay.addWidget(self._cat_back_btn)
         cat_header_lay.addStretch()
-        # Píldora centrada con el nombre y el degradado de la categoría
-        # activa (ver _open_category), para que quede claro en cuál
-        # estamos aunque se haya entrado por un tile o por el buscador.
-        self._cat_pill = CategoryPill(tr_category("Create"), CATEGORY_META["Create"])
-        cat_header_lay.addWidget(self._cat_pill)
         cat_header_lay.addStretch()
-        # Espaciador del mismo ancho que el botón "Volver" para que la
-        # píldora quede realmente centrada en la fila, no solo entre
-        # los dos stretch.
-        cat_header_lay.addSpacing(self._cat_back_btn.sizeHint().width())
         category_layout.addWidget(cat_header)
 
-        self._cat_scroll = QScrollArea()
+        # Banner de la categoría activa (ver _open_category): color, icono,
+        # nombre, frase y número de apps de la categoría.
+        self._cat_hero = CategoryHero()
+
+        self._cat_scroll = SmoothScrollArea()
         self._cat_scroll.setWidgetResizable(True)
         self._cat_scroll.setFrameShape(QFrame.NoFrame)
         self._cat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -797,6 +792,9 @@ class HomePage(QWidget):
         self._cat_v = QVBoxLayout(cat_container)
         self._cat_v.setContentsMargins(20, 0, 20, 20)
         self._cat_scroll.setWidget(cat_container)
+        # El banner va dentro del área desplazable: se mueve con el scroll.
+        self._cat_v.addWidget(self._cat_hero)
+        self._cat_v.addSpacing(8)
 
         self._cat_grid_container = QWidget()
         self._cat_grid_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -871,17 +869,27 @@ class HomePage(QWidget):
         populares), salga de donde salga (categoría o ya en la raíz)."""
         self._show_explore()
 
+    def set_category_tiles_visible(self, visible: bool) -> None:
+        self._cat_tiles_container.setVisible(visible)
+
     def _open_category(self, category: str):
         """Navega a la página de categoría con TODA la biblioteca de esa
         categoría (no un top-N, a diferencia de "Explorar apps")."""
         self._current_category = category
         colors = CATEGORY_META.get(category, ("#6366F1", "#4347B0"))
-        self._cat_pill.set_category(tr_category(category), colors)
         pkgs = [p for p in self._all_packages
                 if _pkg_group(p) == category and self._package_visible(p)]
+        tagline_key = "cat_tagline_" + category.lower()
+        tagline = tr(tagline_key)
+        if tagline == tagline_key:
+            tagline = tr("cat_tagline_all")
+        self._cat_hero.set_category(
+            tr_category(category), tagline,
+            tr("cat_hero_count", count=len(pkgs)), colors,
+            CATEGORY_ICONS_SVG.get(category, CATEGORY_ICONS_SVG["Create"]),
+        )
         self._render_category_grid(pkgs)
         self._stack.setCurrentIndex(self._PAGE_CATEGORY)
-        animate_grid_reflow(self._cat_pill)
         animate_grid_reflow(self._cat_grid_container)
 
     def _show_explore(self):

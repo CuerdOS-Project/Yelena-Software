@@ -43,7 +43,7 @@ _ACTION_IDS = {
 # que este puente se convierta en una vía genérica hacia xbps.
 _ALLOWED_OPTIONS = {
     "install": frozenset({"-y", "-S", "-u", "-yu", "-Su", "-Syu", "--yes"}),
-    "remove": frozenset({"-y", "--yes", "-R", "-f", "--clean-cache"}),
+    "remove": frozenset({"-y", "--yes", "-R", "-f", "-O", "--clean-cache"}),
     "reconfigure": frozenset({"-y", "--yes"}),
 }
 _PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]*$")
@@ -51,6 +51,10 @@ _PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]*$")
 
 class AgentError(RuntimeError):
     """Error seguro y esperable del agente."""
+
+
+class AuthCancelled(AgentError):
+    """El administrador canceló o rechazó el diálogo de autenticación."""
 
 
 def _policy_ok() -> bool:
@@ -87,7 +91,7 @@ def ensure_policy() -> None:
             if result.returncode != 0:
                 # No iniciar después la operación real si el administrador
                 # canceló o rechazó esta autorización previa.
-                raise AgentError("Autorización administrativa cancelada.")
+                raise AuthCancelled("Autorización administrativa cancelada.")
         except OSError:
             raise AgentError("No se pudo preparar la autorización administrativa.")
 
@@ -120,9 +124,11 @@ def _validate_args(operation: str, args: Sequence[str]) -> list[str]:
         elif not _PACKAGE.fullmatch(raw):
             raise AgentError(f"Nombre de paquete no permitido: {raw!r}")
         result.append(raw)
-    if operation != "install" and not any(not x.startswith("-") for x in result):
+    cache_only = operation == "remove" and bool({"-O", "--clean-cache"} & set(result))
+    if operation != "install" and not cache_only and not any(not x.startswith("-") for x in result):
         # -S/-u sin paquete tiene sentido solo en install; no se permite
-        # una operación vacía o global en remove/reconfigure.
+        # una operación vacía o global en remove/reconfigure, salvo la
+        # limpieza de caché de xbps-remove.
         raise AgentError("Debe indicarse al menos un paquete")
     return result
 
@@ -201,7 +207,7 @@ def popen(operation: str, args: Sequence[str], **kwargs) -> subprocess.Popen[str
 
 
 __all__ = [
-    "AgentError", "build_command", "build_xbps_command", "ensure_policy",
+    "AgentError", "AuthCancelled", "build_command", "build_xbps_command", "ensure_policy",
     "build_privileged_command", "authorize", "run", "popen",
     "APPIMAGE_BROKER_ACTION",
 ]

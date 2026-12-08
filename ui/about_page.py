@@ -10,7 +10,7 @@ from PySide6.QtCore import (
     QPropertyAnimation, QEasingCurve, QParallelAnimationGroup,
 )
 from PySide6.QtGui import (
-    QGuiApplication, QIcon, QPixmap,
+    QGuiApplication, QIcon, QPalette, QPixmap,
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.i18n import tr
+from core.svg_icons import svg_pixmap
 from .native_widgets import CardFrame, FeaturedBannerFrame
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -91,17 +92,18 @@ class _InfoCard(CardFrame):
 class _YelenaGreeting(QWidget):
     """Ilustración secreta de Yelena, revelada desde el easter egg de About."""
 
+    _ART_WIDTH = 230
     _ART_HEIGHT = 330
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(230)
+        self.setFixedWidth(self._ART_WIDTH)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
         self._image = QLabel()
-        self._image.setFixedSize(230, self._ART_HEIGHT)
+        self._image.setFixedSize(self._ART_WIDTH, self._ART_HEIGHT)
         self._image.setAlignment(Qt.AlignCenter)
         self._image.hide()
         lay.addWidget(self._image)
@@ -120,7 +122,8 @@ class _YelenaGreeting(QWidget):
 
         screen = QGuiApplication.primaryScreen()
         dpr = screen.devicePixelRatio() if screen else 1.0
-        art = art.scaledToHeight(round(self._ART_HEIGHT * dpr), Qt.SmoothTransformation)
+        art = art.scaled(round(self._ART_WIDTH * dpr), round(self._ART_HEIGHT * dpr),
+                         Qt.KeepAspectRatio, Qt.SmoothTransformation)
         art.setDevicePixelRatio(dpr)
         self._image.setPixmap(art)
         self._image.show()
@@ -239,11 +242,21 @@ class AboutPage(QWidget):
         col.addWidget(grid_wrap)
 
         # ─── Pie: leyenda copyleft corta, centrada y discreta ───
+        footer_row = QHBoxLayout()
+        footer_row.setSpacing(6)
+        footer_row.addStretch()
+        mark = QLabel()
+        mark.setPixmap(svg_pixmap(
+            "copyleft", 14,
+            QGuiApplication.palette().color(QPalette.PlaceholderText).name()))
+        footer_row.addWidget(mark)
         footer = QLabel(tr("about_footer"))
         footer.setObjectName("sectionSub")
         footer.setAlignment(Qt.AlignCenter)
         _set_font(footer, 9)
-        col.addWidget(footer)
+        footer_row.addWidget(footer)
+        footer_row.addStretch()
+        col.addLayout(footer_row)
 
         outer.addLayout(col)
         outer.addStretch()

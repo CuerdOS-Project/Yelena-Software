@@ -25,6 +25,19 @@ def _system_defaults() -> dict:
         "package_engine":           "yelena-buddies",
         "flatpak_remote":           "flathub",
         "sidebar_visible":          "true",
+        # Barra de navegación: posición ("top", "right", "bottom") y si
+        # muestra etiquetas junto a los iconos. Se guarda entre sesiones.
+        "nav_position":             "top",
+        "nav_labels":               "true",
+        # Escala de la barra sin etiquetas: 1, 1.25, 1.5, 1.75 o 2.
+        "nav_scale":                "1",
+        "nav_align":                "center",
+        "nav_menu":                 "false",
+        # Estilo de tienda: "", "discover", "gnome" o "cosmic" (ver core/layout.py).
+        "nav_style":                "",
+        "nav_order":                "",
+        "cat_nav_mode":             "home",
+        "cat_bar_icons":            "off",
         "show_update_status":       "true",
         # Vista de la página de instalados: "list" o "grid" (4 columnas)
         "installed_view":           "list",
@@ -47,6 +60,9 @@ def _system_defaults() -> dict:
         # Timestamp (epoch, string) de la última vez que se sincronizaron
         # repos y se comprobaron actualizaciones ("0" = nunca en este equipo)
         "last_update_check":        "0",
+        # La bienvenida (diapositivas) se muestra solo en el primer arranque
+        # de cada usuario; pasa a "true" en cuanto se enseña.
+        "welcome_shown":            "false",
     }
 
 
