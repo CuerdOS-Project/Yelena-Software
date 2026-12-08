@@ -40,6 +40,10 @@ class ChibiImage(QLabel):
                                    Qt.KeepAspectRatio, Qt.SmoothTransformation)
             scaled.setDevicePixelRatio(ratio)
             self.setPixmap(scaled)
+            # Las ilustraciones no son cuadradas: el label toma su proporción
+            # real para no dejar márgenes vacíos a los lados.
+            self.setFixedSize(round(scaled.width() / ratio),
+                              round(scaled.height() / ratio))
 
 
 class ChibiPlaceholder(QWidget):

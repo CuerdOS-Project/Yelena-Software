@@ -38,3 +38,21 @@ def detect_package_manager() -> str:
     if has_xbps():
         return "xbps"
     return "unknown"
+
+
+def is_live_session() -> bool:
+    """True si el sistema corre desde un medio live (ISO/USB), no instalado."""
+    try:
+        with open("/proc/cmdline", encoding="utf-8", errors="replace") as f:
+            cmdline = f.read()
+    except OSError:
+        cmdline = ""
+    tokens = cmdline.split()
+    live_flags = ("rd.live.image", "boot=live", "casper", "archisobasedir",
+                  "live-media", "rd.live.overlay")
+    if any(t == k or t.startswith(k + "=") for t in tokens for k in live_flags):
+        return True
+    if any(t.startswith("root=live:") for t in tokens):
+        return True
+    import os
+    return os.path.isdir("/run/initramfs/live") or os.path.isdir("/run/archiso")

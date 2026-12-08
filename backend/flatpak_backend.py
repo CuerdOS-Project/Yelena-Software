@@ -491,7 +491,7 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
     progress = 5
     for line in proc.stdout:  # type: ignore
         line = line.rstrip()
-        task.log_lines.append(line)
+        task.add_log(line)
         if "Downloading" in line:
             progress = min(progress + 4, 70)
         elif "Installing" in line or "Updating" in line:
@@ -505,6 +505,7 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
         task.state = TaskState.DONE
     else:
         task.state = TaskState.FAILED
+        task.flush_log()
         task.error_message = "\n".join(task.log_lines[-3:])
         yield (100, f"Failed (exit {proc.returncode})")
         

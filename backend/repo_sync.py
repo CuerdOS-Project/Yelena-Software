@@ -8,7 +8,12 @@ from __future__ import annotations
 import logging
 from typing import Callable, List, Optional, Tuple
 
+from .check_lock import check_lock, is_busy
+
 logger = logging.getLogger(__name__)
+
+_SYNC_LOCK_WAIT = 60.0
+_LOCAL_LOCK_WAIT = 30.0
 
 
 def detect_pkg_mgr() -> str:
@@ -24,14 +29,32 @@ def _selected_xbps_backend():
     return get_updates_backend()
 
 
+_APPIMAGE_BUDGET = 25.0
+
+
 def _appimage_updates() -> Optional[List[dict]]:
-    """Actualizaciones de am-FUSION (None = no se pudo consultar; no tocar la BD)."""
-    try:
-        from . import appimage_backend
-        return appimage_backend.get_updates()
-    except Exception as exc:
-        logger.warning("repo_sync: am-FUSION no consultable: %s", exc)
+    """Actualizaciones de am-FUSION (None = no se pudo consultar; no tocar la BD).
+
+    Se ejecuta en un hilo daemon con presupuesto total: una consulta lenta no
+    debe mantener el candado y la pantalla "Proceso en curso" indefinidamente.
+    """
+    import threading
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            from . import appimage_backend
+            box["v"] = appimage_backend.get_updates()
+        except Exception as exc:
+            logger.warning("repo_sync: am-FUSION no consultable: %s", exc)
+
+    t = threading.Thread(target=_run, daemon=True, name="appimage-updates")
+    t.start()
+    t.join(_APPIMAGE_BUDGET)
+    if t.is_alive():
+        logger.warning("repo_sync: am-FUSION excedió %ss; se omite", _APPIMAGE_BUDGET)
         return None
+    return box.get("v")
 
 
 def _persist_snapshot(updates: List[dict], pkg_mgr: str, include_appimage: bool = False) -> List[dict]:
@@ -50,7 +73,7 @@ def _persist_snapshot(updates: List[dict], pkg_mgr: str, include_appimage: bool 
     return result
 
 
-def refresh_pending_updates_local() -> Tuple[bool, List[dict], str]:
+def _refresh_pending_updates_local() -> Tuple[bool, List[dict], str]:
     """Recalculate pending XBPS + Flatpak updates without refreshing repos.
 
     This uses the already synchronized local repository metadata and does not
@@ -91,7 +114,7 @@ def refresh_pending_updates_local() -> Tuple[bool, List[dict], str]:
         return False, [], str(exc)
 
 
-def sync_repos_and_refresh(
+def _sync_repos_and_refresh(
     is_cancelled: Optional[Callable[[], bool]] = None,
     on_line: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, List[dict], str]:
@@ -138,3 +161,32 @@ def sync_repos_and_refresh(
     except Exception as exc:
         logger.error("repo_sync.sync_repos_and_refresh: %s", exc)
         return False, [], str(exc)
+
+
+def refresh_pending_updates_local() -> Tuple[bool, List[dict], str]:
+    """Igual que la versión interna, sin solaparse con el applet u otra consulta."""
+    with check_lock(_LOCAL_LOCK_WAIT) as acquired:
+        if not acquired:
+            # El applet ya está consultando; conservar el último resultado
+            # fiable en vez de ejecutar una segunda búsqueda en paralelo.
+            try:
+                from .updates_db import updates_db
+                cached, _ = updates_db.load_pending()
+                return True, cached, ""
+            except Exception as exc:
+                logger.warning("repo_sync: no se pudo leer caché durante otra consulta: %s", exc)
+                return False, [], str(exc)
+        return _refresh_pending_updates_local()
+
+
+def sync_repos_and_refresh(
+    is_cancelled: Optional[Callable[[], bool]] = None,
+    on_line: Optional[Callable[[str], None]] = None,
+) -> Tuple[bool, List[dict], str]:
+    """Sincroniza repos y guarda la instantánea, sin solaparse con el applet."""
+    if on_line and is_busy():
+        on_line("Esperando a que termine otra comprobación de actualizaciones...")
+    with check_lock(_SYNC_LOCK_WAIT) as acquired:
+        if not acquired:
+            return False, [], "Se agotó el tiempo de espera de otra comprobación de actualizaciones."
+        return _sync_repos_and_refresh(is_cancelled, on_line)

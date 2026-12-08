@@ -291,7 +291,7 @@ def _check_installed(pkg_name: str) -> PackageStatus:
     try:
         r = subprocess.run(
             [_XBPS_QUERY, pkg_name],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=3,
         )
         if r.returncode == 0 and "state: installed" in r.stdout.lower():
             return PackageStatus.INSTALLED
@@ -492,9 +492,11 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
     pkg_name = task.package.pkgname or task.package.name
 
     if task.task_type == TaskType.INSTALL:
-        cmd = build_xbps_command("install", ["-y", pkg_name])
+        cmd = build_xbps_command(
+            "install", ["-y", pkg_name, *task.extra_packages])
     elif task.task_type == TaskType.REMOVE:
-        cmd = build_xbps_command("remove", ["-y", pkg_name])
+        cmd = build_xbps_command(
+            "remove", ["-y", pkg_name, *task.extra_packages])
     elif task.task_type == TaskType.UPDATE:
         cmd = build_xbps_command("install", ["-yu", pkg_name])
     elif task.task_type == TaskType.REFRESH:
@@ -559,7 +561,7 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
         if kind != "output":
             continue
         line = str(value).rstrip()
-        task.log_lines.append(line)
+        task.add_log(line)
 
         if is_remove:
             # Mensajes específicos de desinstalación XBPS
@@ -623,6 +625,7 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
         task.state = TaskState.DONE
     else:
         from .xbps_error_handler import classify_error
+        task.flush_log()
         tail = "\n".join(task.log_lines[-15:])
         xbps_err = classify_error(tail, exit_code)
         task.state = TaskState.FAILED
@@ -639,7 +642,7 @@ def _get_xbps_installed_version(pkg_name: str) -> str:
     try:
         r = subprocess.run(
             [_XBPS_QUERY, "-p", "pkgver", pkg_name],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=3,
         )
         if r.returncode == 0:
             pkgver = r.stdout.strip()   # "firefox-120.0_1"
@@ -657,7 +660,7 @@ def _get_xbps_arch(pkg_name: str) -> str:
         try:
             r = subprocess.run(
                 [_XBPS_QUERY, "-p", "architecture", pkg_name],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=3,
             )
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
@@ -669,6 +672,27 @@ def _get_xbps_arch(pkg_name: str) -> str:
         return platform.machine()
     except Exception:
         return ""
+
+
+def _installed_versions_bulk() -> dict:
+    """{nombre: versión} de todos los paquetes instalados con UNA sola llamada."""
+    if not _XBPS_QUERY:
+        return {}
+    try:
+        r = subprocess.run([_XBPS_QUERY, "-l"], capture_output=True, text=True,
+                           timeout=15, stdin=subprocess.DEVNULL)
+    except Exception:
+        return {}
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and "-" in parts[1]:
+            name, ver = parts[1].rsplit("-", 1)
+            out[name] = ver
+    return out
+
+
+_PER_PKG_BUDGET = 10.0
 
 
 def get_updates() -> List[dict]:
@@ -694,9 +718,14 @@ def get_updates() -> List[dict]:
         r = subprocess.run(
             [_XBPS_INSTALL, "-un"],
             capture_output=True, text=True, timeout=20,
+            stdin=subprocess.DEVNULL,
         )
     except Exception:
         return []
+
+    import time as _t
+    _installed = _installed_versions_bulk()
+    _t_end = _t.monotonic() + _PER_PKG_BUDGET
 
     # Patrón para detectar "nombre-version_rev" (formato pkgver antiguo)
     _pkgver_re = re.compile(r'^(.+?)-(\d\S+)$')
@@ -727,10 +756,17 @@ def get_updates() -> List[dict]:
             continue
 
         # Versión instalada actualmente (consulta individual, fiable)
-        cur_ver = _get_xbps_installed_version(name)
+        cur_ver = _installed.get(name)
+        if cur_ver is None and _t.monotonic() < _t_end:
+            cur_ver = _get_xbps_installed_version(name)
+        cur_ver = cur_ver or "—"
 
-        # Arquitectura del paquete instalado
-        arch = _get_xbps_arch(name)
+        # Arquitectura del paquete instalado (con presupuesto de tiempo total)
+        if _t.monotonic() < _t_end:
+            arch = _get_xbps_arch(name)
+        else:
+            import platform as _pf
+            arch = _pf.machine()
 
         updates.append({
             "name":            name,
@@ -840,7 +876,7 @@ def refresh_repos_stream(max_retries: int = 2, retry_delay: float = 2.5,
 
         xbps_err = classify_error("\n".join(last_tail), proc.returncode)
         if xbps_err.retryable and attempt <= max_retries:
-            yield ("line", f"⚠ {xbps_err.message} — reintentando "
+            yield ("line", f"[!] {xbps_err.message} — reintentando "
                             f"({attempt}/{max_retries})…")
             _time.sleep(retry_delay)
             continue

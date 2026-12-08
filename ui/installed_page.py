@@ -3,7 +3,10 @@
 from __future__ import annotations
 from typing import List
 
-from PySide6.QtCore import Qt, Signal, QThread, Slot, QTimer, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import (
+    Qt, Signal, QThread, Slot, QTimer, QPropertyAnimation, QEasingCurve,
+    QObject, QEvent,
+)
 from PySide6.QtGui import QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
@@ -54,6 +57,43 @@ def _child_is_button(widget, pos) -> bool:
 
 
 # Installed Row
+
+class _SmoothWheel(QObject):
+    """Rueda de ratón con avance amplio y animado; el touchpad se deja intacto."""
+
+    def __init__(self, scroll: QScrollArea, px_per_notch: int = 150):
+        super().__init__(scroll)
+        self._bar = scroll.verticalScrollBar()
+        self._px = px_per_notch
+        self._target = None
+        self._anim = QPropertyAnimation(self._bar, b"value", self)
+        self._anim.setDuration(170)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.finished.connect(self._reset)
+        scroll.viewport().installEventFilter(self)
+
+    def _reset(self):
+        self._target = None
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Wheel or event.modifiers() & Qt.ControlModifier:
+            return False
+        if not event.pixelDelta().isNull():
+            return False
+        dy = event.angleDelta().y()
+        if not dy:
+            return False
+        base = self._target if self._target is not None else self._bar.value()
+        target = max(self._bar.minimum(),
+                     min(self._bar.maximum(), base - round(dy / 120 * self._px)))
+        self._target = target
+        self._anim.stop()
+        self._anim.setStartValue(self._bar.value())
+        self._anim.setEndValue(target)
+        self._anim.start()
+        event.accept()
+        return True
+
 
 class InstalledRow(CardFrame):
     open_detail      = Signal(object)
@@ -425,6 +465,7 @@ class InstalledPage(QWidget):
         list_wrap_layout.addStretch(1)
         list_scroll.setWidget(list_wrap)
         self._list_scroll = list_scroll
+        self._list_wheel = _SmoothWheel(list_scroll)
         list_scroll.verticalScrollBar().valueChanged.connect(self._sync_rows)
 
         # Vista de cuadrícula (4 columnas)
@@ -453,6 +494,7 @@ class InstalledPage(QWidget):
         grid_wrap_layout.addStretch(1)
         grid_scroll.setWidget(grid_wrap)
         self._grid_scroll = grid_scroll
+        self._grid_wheel = _SmoothWheel(grid_scroll)
 
         self._view_stack = QStackedWidget()
         self._view_stack.addWidget(list_scroll)   # index 0
@@ -466,7 +508,7 @@ class InstalledPage(QWidget):
         # sin explicación (p.ej. filtrar por "XBPS" cuando no hay ningún
         # paquete XBPS instalado).
         self._empty_state = ChibiPlaceholder(
-            "yel-chibi-empty", tr("installed_empty"), size=220)
+            "yel-chibi-plans", tr("installed_empty"), size=300)
 
         self._content_stack = QStackedWidget()
         self._content_stack.addWidget(self._view_stack)     # idx 0
@@ -512,7 +554,7 @@ class InstalledPage(QWidget):
             parts.append("Flatpak")
         if show_xbps()    and app_settings.get_bool("show_xbps"):
             self._pending_sources.add("xbps")
-            parts.append("CuerdOS (Sistema)")
+            parts.append("CuerdOS")
         if show_appimage():
             self._pending_sources.add("appimage")
             parts.append("AppImage")
@@ -892,10 +934,12 @@ class InstalledPage(QWidget):
         pitch = self._row_h + 4
         top = self._list_scroll.verticalScrollBar().value()
         vh = self._list_scroll.viewport().height()
-        first = max(0, top // pitch - 6)
-        last = min(n, (top + vh) // pitch + 7)
-        wanted = {_pkg_key(pkgs[i]) for i in range(first, last)}
-        for key in [k for k in live if k not in wanted]:
+        first = max(0, top // pitch - 10)
+        last = min(n, (top + vh) // pitch + 11)
+        keep_first = max(0, first - 20)
+        keep_last = min(n, last + 20)
+        keep = {_pkg_key(pkgs[i]) for i in range(keep_first, keep_last)}
+        for key in [k for k in live if k not in keep]:
             row = live.pop(key)
             row.hide()
             row.deleteLater()
@@ -925,10 +969,14 @@ class InstalledPage(QWidget):
             live[key] = row
 
     def _reset_live_rows(self) -> None:
-        for row in self._row_widgets.values():
+        # Se vacía el dict ANTES de tocar los widgets: hide()/deleteLater()
+        # pueden disparar señales que re-entran en _sync_rows y modifican
+        # _row_widgets durante la iteración (RuntimeError).
+        rows = list(self._row_widgets.values())
+        self._row_widgets.clear()
+        for row in rows:
             row.hide()
             row.deleteLater()
-        self._row_widgets.clear()
         self._sync_rows()
 
     def showEvent(self, event):

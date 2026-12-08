@@ -92,8 +92,9 @@ QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { width: 18px; background
 QLineEdit { background: #383838; color: #ebebeb; border: 1px solid #5c5c5c; border-radius: 6px; padding: 5px 10px; }
 QLineEdit:focus { border-color: {ACCENT}; }
 QLineEdit:disabled { color: #606060; }
-QTextEdit { background: #202020; color: #c0c0c0; border: 1px solid #4a4a4a; border-radius: 6px; font-family: monospace; font-size: 11px; padding: 8px; }
-QPlainTextEdit { background: #202020; color: #c0c0c0; border: 1px solid #4a4a4a; border-radius: 6px; font-family: monospace; font-size: 11px; padding: 8px; }
+QTextEdit { background: #202020; color: #c0c0c0; border: 1px solid #4a4a4a; border-radius: 6px; padding: 8px; }
+QPlainTextEdit { background: #202020; color: #c0c0c0; border: 1px solid #4a4a4a; border-radius: 6px; padding: 8px; }
+QTextEdit[terminal="true"], QPlainTextEdit[terminal="true"] { font-family: "{MONO_FAMILY}"; font-size: {MONO_PT}pt; }
 QListWidget { background: #303030; color: #ebebeb; border: 1px solid #4a4a4a; border-radius: 8px; outline: none; }
 QListWidget::item { padding: 9px 14px; border-radius: 5px; }
 QListWidget::item:selected { background: {ACCENT}; color: #ffffff; }
@@ -268,7 +269,13 @@ def detect_system_accent_color(app: Optional[QApplication] = None) -> str:
 
 def _apply_csds(app: QApplication, accent: str) -> None:
     app.setStyle("Fusion")
-    app.setStyleSheet(CSDS_QSS_TEMPLATE.replace("{ACCENT}", accent))
+    from PySide6.QtGui import QFontDatabase
+    mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    pt = mono.pointSizeF() if mono.pointSizeF() > 0 else 10
+    app.setStyleSheet(CSDS_QSS_TEMPLATE
+                      .replace("{ACCENT}", accent)
+                      .replace("{MONO_FAMILY}", mono.family())
+                      .replace("{MONO_PT}", f"{pt:g}"))
 
 
 def _apply_breeze(app: QApplication) -> bool:

@@ -20,7 +20,7 @@ from typing import Callable, Iterator, Mapping
 ProcessEvent = tuple[str, str | float | int]
 
 # Pregunta interactiva sin salto de línea final ("... type a number and press ENTER)?").
-_CHOICE_PROMPT_RE = re.compile(r"type a number", re.IGNORECASE)
+_CHOICE_PROMPT_RE = re.compile(rb"type a number")
 
 
 def _terminate_process(proc: subprocess.Popen[bytes], grace_seconds: float = 3.0) -> None:
@@ -47,27 +47,45 @@ def _terminate_process(proc: subprocess.Popen[bytes], grace_seconds: float = 3.0
         proc.wait()
 
 
+_RECORD_SPLIT_RE = re.compile(rb"\r\n|\r|\n")
+
+# Tras terminar el proceso principal, tiempo máximo que se espera a que se
+# vacíe la tubería. Un descendiente (p. ej. una AppImage lanzada por el
+# instalador) puede heredar stdout y mantenerla abierta indefinidamente.
+_PIPE_EXIT_GRACE = 1.0
+
+
 def _drain_complete_lines(buffer: bytearray, final: bool = False) -> list[str]:
-    """Extrae registros terminados en LF o CR, incluyendo CRLF como uno."""
+    """Extrae registros terminados en LF o CR, incluyendo CRLF como uno.
+
+    Usa una regex compilada (en C) en lugar de recorrer byte a byte en Python:
+    con instaladores que vuelcan MB de salida la diferencia es de órdenes de
+    magnitud.
+    """
+    data = bytes(buffer)
     lines: list[str] = []
     start = 0
-    i = 0
-    while i < len(buffer):
-        byte = buffer[i]
-        if byte not in (10, 13):
-            i += 1
-            continue
-        lines.append(bytes(buffer[start:i]).decode("utf-8", errors="replace"))
-        if byte == 13 and i + 1 < len(buffer) and buffer[i + 1] == 10:
-            i += 1
-        i += 1
-        start = i
+    for match in _RECORD_SPLIT_RE.finditer(data):
+        lines.append(data[start:match.start()].decode("utf-8", errors="replace"))
+        start = match.end()
     if start:
         del buffer[:start]
     if final and buffer:
         lines.append(bytes(buffer).decode("utf-8", errors="replace"))
         buffer.clear()
     return lines
+
+
+def _read_available(fd: int, buffer: bytearray) -> None:
+    """Lee sin bloquear todo lo que quede en la tubería."""
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except (BlockingIOError, OSError):
+            return
+        if not chunk:
+            return
+        buffer.extend(chunk)
 
 
 def stream_process(
@@ -112,6 +130,7 @@ def stream_process(
     started = time.monotonic()
     next_heartbeat = started + heartbeat_seconds
     stream_open = True
+    exited_at: float | None = None
     try:
         os.set_blocking(proc.stdout.fileno(), False)
         selector.register(proc.stdout, selectors.EVENT_READ)
@@ -142,7 +161,7 @@ def stream_process(
                     if line:
                         yield ("output", line)
                 if on_choice is not None and buffer and _CHOICE_PROMPT_RE.search(
-                        bytes(buffer).decode("utf-8", errors="replace")):
+                        bytes(buffer).lower()):
                     question = bytes(buffer).decode("utf-8", errors="replace").strip()
                     buffer.clear()
                     yield ("output", question)
@@ -159,6 +178,21 @@ def stream_process(
                     del buffer[:65536]
                     yield ("output", piece)
             now = time.monotonic()
+            if stream_open and proc.poll() is not None:
+                # El proceso ya terminó pero la tubería sigue abierta (hijo que
+                # heredó stdout): vaciar lo pendiente y no esperar más.
+                if exited_at is None:
+                    exited_at = now
+                elif now - exited_at >= _PIPE_EXIT_GRACE:
+                    _read_available(proc.stdout.fileno(), buffer)
+                    try:
+                        selector.unregister(proc.stdout)
+                    except (KeyError, ValueError):
+                        pass
+                    stream_open = False
+                    for line in _drain_complete_lines(buffer, final=True):
+                        if line:
+                            yield ("output", line)
             if now >= next_heartbeat:
                 yield ("heartbeat", now - started)
                 next_heartbeat = now + heartbeat_seconds

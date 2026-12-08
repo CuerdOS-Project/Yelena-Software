@@ -1,11 +1,26 @@
 # Vera_Shop — Shared data models
 
 from __future__ import annotations
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Callable, List, Optional
+
+
+# ── Registro de salida de una tarea ──────────────────────────────────────────
+# Una instalación grande (AppImages de cientos de MB, descargas con wget en
+# modo «puntos») puede emitir decenas de miles de líneas. El registro está
+# acotado, se recorta por bloques (coste amortizado O(1) por línea) y las
+# líneas de progreso se colapsan en una sola «línea viva» en vez de crecer.
+LOG_MAX_LINES = 10_000
+LOG_TRIM_SLACK = 1_000
+LOG_MAX_LINE_CHARS = 4_096
+
+# «  50K .......... .......... 12% 3.88M 19s», «[#####   ] 45%», «#### 45.3%»…
+_PROGRESS_LINE_RE = re.compile(
+    r"^\s*(?:\d+[KMGT]?\s+)?\[?[.#=>\-_\s]{8,}.*\d{1,3}(?:[.,]\d+)?\s*%")
 
 
 class PackageSource(Enum):
@@ -87,6 +102,12 @@ class Package:
     dependencies: List[str] = field(default_factory=list)
     changelog: str = ""
 
+    def __post_init__(self) -> None:
+        # Descripciones limpias sea cual sea la fuente (ANSI, HTML, cabeceras).
+        from .text_clean import clean_description
+        self.summary = clean_description(self.summary)
+        self.description = clean_description(self.description)
+
     @property
     def size_str(self) -> str:
         if self.size_bytes <= 0:
@@ -122,7 +143,7 @@ class Package:
                 return "AppImage (Local)"
         labels = {
             PackageSource.FLATPAK:  "Flatpak",
-            PackageSource.XBPS:     "CuerdOS (Sistema)",
+            PackageSource.XBPS:     "CuerdOS",
             PackageSource.LOCAL:    "Local",
             PackageSource.APPIMAGE: "AppImage",
         }
@@ -201,7 +222,15 @@ class Task:
     progress_indeterminate: bool = False
     status_text: str = ""
     error_message: str = ""
+    # Paquetes que se instalan/actualizan en la misma transacción (resolver
+    # conflictos de librerías compartidas).
+    extra_packages: List[str] = field(default_factory=list)
     log_lines: List[str] = field(default_factory=list)
+    # Líneas recortadas por el frente (para índices absolutos estables en la GUI)
+    log_dropped: int = 0
+    # Última línea de progreso «en vivo» (barra de descarga); aún no está en log_lines
+    live_line: str = field(default="", repr=False)
+    _log_lock: object = field(default_factory=threading.Lock, repr=False, compare=False)
     # Metadatos de transferencia reportados por FPM; el tamaño total puede
     # ser desconocido cuando AM solo expone el tamaño parcial del archivo.
     downloaded_bytes: int = 0
@@ -219,3 +248,49 @@ class Task:
     active_process: object = field(default=None, repr=False, compare=False)
     # Lo asigna el TaskWorker: pregunta al usuario cuando el instalador pide elegir una variante.
     ask_choice: Optional[Callable[[str, list], Optional[str]]] = field(default=None, repr=False, compare=False)
+
+    # ── registro acotado y seguro entre hilos ────────────────────────────────
+    def add_log(self, line: str) -> None:
+        """Añade una línea de salida (hilo del worker).
+
+        Las líneas de barra de progreso sustituyen a la anterior en vez de
+        acumularse; al llegar una línea normal la última se conserva en el log.
+        """
+        if len(line) > LOG_MAX_LINE_CHARS:
+            line = line[:LOG_MAX_LINE_CHARS] + "…"
+        with self._log_lock:
+            if _PROGRESS_LINE_RE.match(line):
+                self.live_line = line
+                return
+            if self.live_line:
+                self.log_lines.append(self.live_line)
+                self.live_line = ""
+            self.log_lines.append(line)
+            if len(self.log_lines) > LOG_MAX_LINES + LOG_TRIM_SLACK:
+                cut = len(self.log_lines) - LOG_MAX_LINES
+                del self.log_lines[:cut]
+                self.log_dropped += cut
+
+    def flush_log(self) -> None:
+        """Vuelca la línea viva al registro (al terminar la tarea)."""
+        with self._log_lock:
+            if self.live_line:
+                self.log_lines.append(self.live_line)
+                self.live_line = ""
+
+    def log_total(self) -> int:
+        with self._log_lock:
+            return self.log_dropped + len(self.log_lines)
+
+    def read_log(self, since: int) -> tuple[list[str], int, str]:
+        """Líneas nuevas desde el índice absoluto `since`.
+
+        Devuelve (líneas, total_absoluto, línea_viva). Si `since` queda fuera
+        de rango (log reiniciado) devuelve todo lo disponible.
+        """
+        with self._log_lock:
+            total = self.log_dropped + len(self.log_lines)
+            start = since - self.log_dropped
+            if start < 0 or since > total:
+                start = 0
+            return self.log_lines[start:], total, self.live_line

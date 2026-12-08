@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import html
 from urllib.request import Request, urlopen
 
 from PySide6.QtCore import Qt, Signal, Slot, QThread, QSize
-from PySide6.QtGui import QColor, QTextCursor, QTextBlockFormat, QPixmap
+from PySide6.QtGui import QColor, QFont, QTextCursor, QTextBlockFormat, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QScrollArea, QFrame, QSizePolicy, QTextBrowser, QComboBox, QPushButton,
@@ -17,6 +18,10 @@ from backend.task_manager import TaskManager
 from .icon_widget import AppIconWidget
 from .native_widgets import BadgeLabel, InstallButton, RemoveButton, UpdateButton, BackButton
 from .theme import TintedLabel, semantic_color
+from .task_status import (
+    PACKAGE_TASK_TYPES, ElideLabel, active_task_for, apply_progress,
+    make_progress_bar, package_key, status_line,
+)
 
 
 def _pkg_fallback_icon(pkg: Package) -> str:
@@ -74,6 +79,40 @@ class _StarsWidget(QWidget):
             r = QRectF(i * (self._SIZE + 2), 0, self._SIZE, self._SIZE)
             _paint_symbolic(p, "star_filled" if i < self._filled else "star", r, color)
         p.end()
+
+
+class _TaskPanel(QWidget):
+    """Proceso en vivo de la tarea del paquete: texto de estado, porcentaje
+    y barra de progreso. Sustituye a los botones mientras hay una tarea."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("detailTaskPanel")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self._status = ElideLabel("")
+        font = self._status.font()
+        font.setPointSize(12)
+        font.setBold(True)
+        self._status.setFont(font)
+        row.addWidget(self._status, stretch=1)
+        self._percent = QLabel("")
+        self._percent.setObjectName("detailMeta")
+        row.addWidget(self._percent)
+        lay.addLayout(row)
+
+        self._bar = make_progress_bar(8)
+        lay.addWidget(self._bar)
+
+    def set_task(self, task) -> None:
+        self._status.setText(status_line(task))
+        apply_progress(self._bar, task)
+        determinate = self._bar.maximum() != 0 and task.progress > 0
+        self._percent.setText(f"{task.progress}%" if determinate else "")
 
 
 class _AMMetaWorker(QThread):
@@ -145,8 +184,6 @@ class AppDetailPage(QWidget):
         self._tm = task_manager
         self._package: Package | None = None
         self._switching_source = False
-        # Maps task_id -> TaskType so we know what completed
-        self._pending: dict[str, TaskType] = {}
         self._meta_looked_up: set[str] = set()
         self._meta_workers: list[_AMMetaWorker] = []
         self._screenshot_workers: list[_ScreenshotWorker] = []
@@ -179,22 +216,44 @@ class AppDetailPage(QWidget):
         back_btn.clicked.connect(self.go_back)
         self._content_layout.addWidget(back_btn, alignment=Qt.AlignLeft)
 
-        # Hero row
+        # Cabecera: icono grande + nombre, desarrollador y categoría
         hero = QHBoxLayout()
-        hero.setSpacing(20)
+        hero.setSpacing(28)
 
-        self._icon = AppIconWidget("App", size=80, radius=18)
-        hero.addWidget(self._icon)
+        self._icon = AppIconWidget("App", size=144, radius=32)
+        hero.addWidget(self._icon, alignment=Qt.AlignVCenter)
 
         name_col = QVBoxLayout()
-        name_col.setSpacing(4)
+        name_col.setSpacing(3)
 
+        name_col.addStretch()
         self._name_lbl = QLabel(tr("details_app_name_placeholder"))
         self._name_lbl.setObjectName("detailName")
+        self._name_lbl.setWordWrap(True)
+        self._name_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        name_font = self._name_lbl.font()
+        name_font.setPointSize(30)
+        name_font.setWeight(QFont.Bold)
+        self._name_lbl.setFont(name_font)
         name_col.addWidget(self._name_lbl)
+
+        self._developer_lbl = QLabel("")
+        self._developer_lbl.setObjectName("detailMetaValue")
+        dev_font = self._developer_lbl.font()
+        dev_font.setPointSize(13)
+        self._developer_lbl.setFont(dev_font)
+        name_col.addWidget(self._developer_lbl)
+
+        self._category_lbl = QLabel("")
+        self._category_lbl.setObjectName("detailMeta")
+        cat_font = self._category_lbl.font()
+        cat_font.setPointSize(11)
+        self._category_lbl.setFont(cat_font)
+        name_col.addWidget(self._category_lbl)
 
         badge_row = QHBoxLayout()
         badge_row.setSpacing(8)
+        badge_row.setContentsMargins(0, 6, 0, 0)
         self._source_badge = BadgeLabel("", "flatpak", show_icon=False)
         badge_row.addWidget(self._source_badge)
 
@@ -209,52 +268,67 @@ class AppDetailPage(QWidget):
         self._arch_badge.setVisible(False)
         badge_row.addWidget(self._arch_badge)
 
-        self._version_lbl = QLabel("")
-        self._version_lbl.setObjectName("detailVersion")
-        badge_row.addWidget(self._version_lbl)
-        badge_row.addStretch()
-        name_col.addLayout(badge_row)
-
         self._stars_lbl = _StarsWidget()
         self._stars_lbl.setObjectName("stars")
-        name_col.addWidget(self._stars_lbl)
+        badge_row.addWidget(self._stars_lbl)
+        badge_row.addStretch()
+        name_col.addLayout(badge_row)
+        name_col.addStretch()
+        hero.addLayout(name_col, stretch=1)
+        self._content_layout.addLayout(hero)
+
+        # Fila de acciones: selector de fuente + botones
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
 
         self._source_selector = QComboBox()
         self._source_selector.setObjectName("detailSourceSelector")
         self._source_selector.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        self._source_selector.setMinimumWidth(92)
-        self._source_selector.setMaximumWidth(180)
+        self._source_selector.setMinimumWidth(120)
         self._source_selector.setToolTip(tr("search_source_label"))
         self._source_selector.currentIndexChanged.connect(self._on_source_changed)
+        self._source_label = QLabel(tr("search_source_label"))
+        self._source_label.setObjectName("detailMeta")
+        self._source_label.setVisible(False)
         self._source_selector.setVisible(False)
-        name_col.addWidget(self._source_selector)
-
-        hero.addLayout(name_col, stretch=1)
-
-        # Action buttons
-        btn_col = QVBoxLayout()
-        btn_col.setSpacing(8)
-        btn_col.setAlignment(Qt.AlignTop | Qt.AlignRight)
+        actions.addWidget(self._source_label)
+        actions.addWidget(self._source_selector)
 
         self._install_btn = InstallButton(tr("install"))
         self._install_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self._install_btn.clicked.connect(self._on_install)
-        btn_col.addWidget(self._install_btn)
-
-        self._remove_btn = RemoveButton(tr("remove"))
-        self._remove_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self._remove_btn.setVisible(False)
-        self._remove_btn.clicked.connect(self._on_remove)
-        btn_col.addWidget(self._remove_btn)
+        actions.addWidget(self._install_btn)
 
         self._update_btn = UpdateButton(tr("update"))
         self._update_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self._on_update)
-        btn_col.addWidget(self._update_btn)
+        actions.addWidget(self._update_btn)
 
-        hero.addLayout(btn_col)
-        self._content_layout.addLayout(hero)
+        self._remove_btn = RemoveButton(tr("remove"))
+        self._remove_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self._remove_btn.setVisible(False)
+        self._remove_btn.clicked.connect(self._on_remove)
+        actions.addWidget(self._remove_btn)
+        actions.addStretch()
+        self._content_layout.addLayout(actions)
+
+        self._task_panel = _TaskPanel()
+        self._task_panel.setVisible(False)
+        self._content_layout.addWidget(self._task_panel)
+        self._content_layout.addWidget(_make_sep())
+
+        # Fila de datos clave (se reconstruye en load_package)
+        self._stats_row = QHBoxLayout()
+        self._stats_row.setSpacing(40)
+        self._content_layout.addLayout(self._stats_row)
+
+        self._links_lbl = QLabel("")
+        self._links_lbl.setObjectName("detailMetaValue")
+        self._links_lbl.setTextFormat(Qt.RichText)
+        self._links_lbl.setOpenExternalLinks(True)
+        self._links_lbl.setVisible(False)
+        self._content_layout.addWidget(self._links_lbl)
         self._content_layout.addWidget(_make_sep())
 
         # Summary
@@ -313,55 +387,45 @@ class AppDetailPage(QWidget):
         self._changelog_browser.setMinimumHeight(80)
         self._changelog_browser.setMaximumHeight(220)
 
-        left_col = QVBoxLayout()
-        left_col.setSpacing(10)
-        left_col.addWidget(self._screenshots_panel)
+        self._content_layout.addWidget(self._screenshots_panel)
         self._description_title = QLabel(tr("details_description"))
         self._description_title.setObjectName("sectionHeader")
         description_font = self._description_title.font()
         description_font.setBold(True)
         self._description_title.setFont(description_font)
-        left_col.addWidget(self._description_title, alignment=Qt.AlignLeft)
-        left_col.addWidget(self._desc_browser)
-        left_col.addWidget(self._changelog_title)
-        left_col.addWidget(self._changelog_browser)
+        self._content_layout.addWidget(self._description_title, alignment=Qt.AlignLeft)
+        self._content_layout.addWidget(self._desc_browser)
+        self._content_layout.addWidget(self._changelog_title)
+        self._content_layout.addWidget(self._changelog_browser)
+        self._content_layout.addWidget(_make_sep())
 
-        details_card = QFrame()
-        details_card.setObjectName("packageDetailsCard")
-        details_card.setMinimumWidth(280)
-        details_card.setMaximumWidth(390)
-        details_layout = QVBoxLayout(details_card)
-        details_layout.setContentsMargins(18, 16, 18, 16)
-        details_layout.setSpacing(6)
         details_lbl = QLabel(tr("details_package"))
         details_lbl.setObjectName("sectionHeader")
         details_font = details_lbl.font()
         details_font.setBold(True)
         details_lbl.setFont(details_font)
-        details_layout.addWidget(details_lbl)
+        self._content_layout.addWidget(details_lbl, alignment=Qt.AlignLeft)
         self._meta_container = QVBoxLayout()
         self._meta_container.setSpacing(4)
-        details_layout.addLayout(self._meta_container)
+        self._content_layout.addLayout(self._meta_container)
         self._dependencies_button = QPushButton(tr("details_view_dependencies"))
         self._dependencies_button.setObjectName("detailsDependenciesButton")
         self._dependencies_button.clicked.connect(self._toggle_dependencies)
-        details_layout.addWidget(self._dependencies_button)
+        self._content_layout.addWidget(self._dependencies_button, alignment=Qt.AlignLeft)
         self._dependencies_browser = QTextBrowser()
         self._dependencies_browser.setObjectName("detailsDependencies")
         self._dependencies_browser.setMaximumHeight(180)
         self._dependencies_browser.setVisible(False)
-        details_layout.addWidget(self._dependencies_browser)
-        details_layout.addStretch()
+        self._content_layout.addWidget(self._dependencies_browser)
 
-        body = QHBoxLayout()
-        body.setSpacing(22)
-        body.addLayout(left_col, stretch=2)
-        body.addWidget(details_card, stretch=1, alignment=Qt.AlignTop)
-        self._content_layout.addLayout(body)
+        self._content_layout.addStretch(1)
 
-        self._content_layout.addStretch()
-
-        # Connect task completion to update button states
+        # La cola manda: cualquier tarea de este paquete (lanzada aquí, desde
+        # la búsqueda o antes de abrir la ficha) se refleja en vivo.
+        self._tm.task_added.connect(self._on_task_added)
+        self._tm.task_started.connect(self._on_task_event)
+        self._tm.task_updated.connect(self._on_task_progress)
+        self._tm.task_cancelled.connect(self._on_task_event)
         self._tm.task_completed.connect(self._on_task_finished)
 
     # Public
@@ -387,6 +451,7 @@ class AppDetailPage(QWidget):
                 Qt.ToolTipRole,
             )
         self._source_selector.setVisible(len(variants) > 1)
+        self._source_label.setVisible(len(variants) > 1)
         for index, variant in enumerate(variants):
             if variant.id == pkg.id:
                 self._source_selector.setCurrentIndex(index)
@@ -403,7 +468,11 @@ class AppDetailPage(QWidget):
 
         # Name & badges
         self._name_lbl.setText(pkg.name)
-        self._version_lbl.setText(pkg.version or "")
+        self._developer_lbl.setText(pkg.developer or "")
+        self._developer_lbl.setVisible(bool(pkg.developer))
+        self._category_lbl.setText(tr_category(pkg.category))
+        self._category_lbl.setVisible(bool(pkg.category))
+        self._rebuild_stats(pkg)
         self._arch_badge.setVisible(pkg.is_32bit)
         self._arch_warning_lbl.setVisible(pkg.is_32bit)
 
@@ -456,21 +525,12 @@ class AppDetailPage(QWidget):
             if item.widget():
                 item.widget().deleteLater()
 
-        self._meta_container.addWidget(_meta_row(tr("meta_developer"), pkg.developer))
-        self._meta_container.addWidget(_meta_row(tr("meta_version"), pkg.version))
-        self._meta_container.addWidget(_meta_row(tr("details_download_size"), pkg.size_str))
-        self._meta_container.addWidget(_meta_row(tr("details_disk_size"), pkg.disk_size_str if pkg.is_installed else tr("details_unknown")))
         self._meta_container.addWidget(_meta_row(tr("meta_type"), pkg.source_label))
         if pkg.architecture or pkg.is_32bit:
             arch_value = pkg.architecture or ("i686 / 32-bit" if pkg.is_32bit else "")
             self._meta_container.addWidget(_meta_row(tr("meta_architecture"), arch_value))
         if pkg.repository:
             self._meta_container.addWidget(_meta_row(tr("meta_repository"), pkg.repository))
-        self._meta_container.addWidget(_meta_row(tr("meta_category"), tr_category(pkg.category)))
-        if pkg.license:
-            self._meta_container.addWidget(_meta_row(tr("meta_license"), pkg.license))
-        if pkg.website:
-            self._meta_container.addWidget(_meta_row(tr("meta_website"), pkg.website))
         if pkg.appstream_id:
             self._meta_container.addWidget(_meta_row(tr("meta_app_id"), pkg.appstream_id))
 
@@ -485,6 +545,45 @@ class AppDetailPage(QWidget):
         self._dependencies_browser.setVisible(False)
 
         self._start_am_meta_lookup(pkg)
+
+    def _rebuild_stats(self, pkg: Package) -> None:
+        while self._stats_row.count():
+            item = self._stats_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        entries = []
+        if pkg.size_bytes > 0:
+            entries.append((tr("details_download_size"), pkg.size_str))
+        if pkg.is_installed and pkg.disk_size_str:
+            entries.append((tr("details_disk_size"), pkg.disk_size_str))
+        if pkg.license:
+            entries.append((tr("meta_license"), pkg.license))
+        if pkg.version:
+            entries.append((tr("meta_version"), pkg.version))
+        for label, value in entries:
+            box = QWidget()
+            col = QVBoxLayout(box)
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(2)
+            lbl = QLabel(label)
+            lbl.setObjectName("detailMeta")
+            val = QLabel(value)
+            val.setObjectName("detailMetaValue")
+            val_font = val.font()
+            val_font.setBold(True)
+            val.setFont(val_font)
+            col.addWidget(lbl)
+            col.addWidget(val)
+            self._stats_row.addWidget(box)
+        self._stats_row.addStretch()
+
+        site = (pkg.website or "").strip()
+        if site.startswith(("http://", "https://")):
+            safe = html.escape(site, quote=True)
+            self._links_lbl.setText(f'<a href="{safe}">{html.escape(tr("meta_website"))}</a>')
+            self._links_lbl.setVisible(True)
+        else:
+            self._links_lbl.setVisible(False)
 
     def _toggle_dependencies(self) -> None:
         visible = not self._dependencies_browser.isVisible()
@@ -648,7 +747,8 @@ class AppDetailPage(QWidget):
                 continue
         cursor.setBlockFormat(block_fmt)
 
-        cursor.insertText(description or "")
+        from backend.text_clean import clean_description
+        cursor.insertText(clean_description(description or ""))
         self._desc_browser.setTextCursor(cursor)
         self._desc_browser.moveCursor(QTextCursor.Start)
 
@@ -664,15 +764,23 @@ class AppDetailPage(QWidget):
         # am-FUSION se actualiza solo desde la zona de Actualizaciones.
         show_update = not is_am_fusion and (has_update or (is_appimage and installed))
 
+        # Con una tarea en marcha, el proceso ocupa el sitio de los botones.
+        task = active_task_for(self._tm, self._package)
+        busy = task is not None
+        self._task_panel.setVisible(busy)
+        self._source_selector.setEnabled(not busy)
+        if busy:
+            self._task_panel.set_task(task)
+
         self._installed_badge.setVisible(installed)
-        self._install_btn.setVisible(not installed)
+        self._install_btn.setVisible(not installed and not busy)
         self._install_btn.setEnabled(True)
         size_suffix = f" ({self._package.size_str})" if self._package.size_bytes > 0 else ""
         self._install_btn.setText(f"{tr('install')}{size_suffix}")
-        self._remove_btn.setVisible(installed)
+        self._remove_btn.setVisible(installed and not busy)
         self._remove_btn.setEnabled(True)
         self._remove_btn.setText(tr("remove"))
-        self._update_btn.setVisible(show_update)
+        self._update_btn.setVisible(show_update and not busy)
         self._update_btn.setEnabled(True)
         self._update_btn.setText(tr("update"))
 
@@ -693,10 +801,7 @@ class AppDetailPage(QWidget):
             )
             if reply != QMessageBox.Yes:
                 return
-        task = self._tm.submit(self._package, TaskType.INSTALL)
-        self._pending[task.id] = TaskType.INSTALL
-        self._install_btn.setEnabled(False)
-        self._install_btn.setText(tr("installing"))
+        self._tm.submit(self._package, TaskType.INSTALL)   # task_added refresca la ficha
 
     def _on_remove(self):
         if not self._package:
@@ -713,10 +818,7 @@ class AppDetailPage(QWidget):
             )
             if reply != QMessageBox.Yes:
                 return
-        task = self._tm.submit(self._package, TaskType.REMOVE)
-        self._pending[task.id] = TaskType.REMOVE
-        self._remove_btn.setEnabled(False)
-        self._remove_btn.setText(tr("removing"))
+        self._tm.submit(self._package, TaskType.REMOVE)
 
     def _on_update(self):
         if not self._package:
@@ -725,10 +827,7 @@ class AppDetailPage(QWidget):
             if self._package.repository != "am-FUSION":
                 self._on_update_appimage()
             return
-        task = self._tm.submit(self._package, TaskType.UPDATE)
-        self._pending[task.id] = TaskType.UPDATE
-        self._update_btn.setEnabled(False)
-        self._update_btn.setText(tr("updating"))
+        self._tm.submit(self._package, TaskType.UPDATE)
 
     def _on_update_appimage(self):
         """Actualiza un AppImage ya instalado: pide el archivo .AppImage
@@ -748,24 +847,41 @@ class AppDetailPage(QWidget):
             return
 
         self._package.source_path = path
-        task = self._tm.submit(self._package, TaskType.UPDATE)
-        self._pending[task.id] = TaskType.UPDATE
-        self._update_btn.setEnabled(False)
-        self._update_btn.setText(tr("updating"))
+        self._tm.submit(self._package, TaskType.UPDATE)
+
+    def _is_mine(self, task) -> bool:
+        return (self._package is not None
+                and task is not None
+                and task.task_type in PACKAGE_TASK_TYPES
+                and package_key(task.package) == package_key(self._package))
+
+    def _on_task_added(self, task) -> None:
+        if self._is_mine(task):
+            self._refresh_buttons()
+
+    @Slot(str)
+    def _on_task_event(self, task_id: str) -> None:
+        if self._is_mine(self._tm.get(task_id)):
+            self._refresh_buttons()
+
+    @Slot(str, int, str)
+    def _on_task_progress(self, task_id: str, _progress: int, _status: str) -> None:
+        task = self._tm.get(task_id)
+        if self._is_mine(task) and self._task_panel.isVisible():
+            self._task_panel.set_task(task)
 
     @Slot(str, bool, str)
     def _on_task_finished(self, task_id: str, success: bool, message: str):
-        task_type = self._pending.pop(task_id, None)
-        if task_type is None or not self._package:
+        task = self._tm.get(task_id)
+        if not self._is_mine(task):
             return
 
         if success:
-            if task_type == TaskType.INSTALL:
-                self._package.status = PackageStatus.INSTALLED
-            elif task_type == TaskType.REMOVE:
-                self._package.status = PackageStatus.NOT_INSTALLED
-            elif task_type == TaskType.UPDATE:
-                self._package.status = PackageStatus.INSTALLED
+            status = (PackageStatus.NOT_INSTALLED if task.task_type == TaskType.REMOVE
+                      else PackageStatus.INSTALLED)
+            self._package.status = status
+            task.package.status = status
+            self._rebuild_stats(self._package)
 
         # Refresh button states (re-enable on failure too)
         self._refresh_buttons()
