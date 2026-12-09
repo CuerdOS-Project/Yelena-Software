@@ -26,7 +26,7 @@ class KdiImageTests(unittest.TestCase):
         self.assertTrue(decode_kdi(kdi.read_bytes()).startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_chibi_resources_are_kdi_and_decode_to_png(self):
-        for name in ("yel-chibi-search", "yel-chibi-updates-non"):
+        for name in ("yel-chibi-dreamer", "yel-chibi-magnifier", "yel-chibi-tablet"):
             kdi = ROOT / "resources" / "images" / f"{name}.kdi"
             self.assertTrue(kdi.is_file(), name)
             self.assertFalse((ROOT / "resources" / "images" / f"{name}.png").exists())

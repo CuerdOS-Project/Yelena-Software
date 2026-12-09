@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 import core.settings as app_settings
+import core.layout as nav_layout
 from .native_widgets import InstallButton
 from core.i18n import tr, set_language, SUPPORTED
 from backend.system_detect import show_xbps, show_flatpak
@@ -218,6 +219,7 @@ class SettingsPage(QWidget):
 
     language_changed = Signal(str)   # new lang code
     sources_changed = Signal()
+    layout_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -509,12 +511,105 @@ class SettingsPage(QWidget):
         self._chk_update_status.setChecked(app_settings.get_bool("show_update_status"))
         v.addWidget(self._chk_update_status)
 
-        hint_lbl = QLabel(tr("settings_show_update_status_hint"))
-        hint_lbl.setObjectName("sectionSub")
-        hint_lbl.setWordWrap(True)
-        v.addWidget(hint_lbl)
-
         v.addWidget(_sep())
+
+        # Personalización de la tienda: pestaña propia (disposición, barra
+        # de navegación, etiquetas y categorías).
+        store_page = QWidget()
+        store_scroll = QScrollArea()
+        store_scroll.setWidgetResizable(True)
+        store_scroll.setFrameShape(QFrame.NoFrame)
+        store_content = QWidget()
+        store_v = QVBoxLayout(store_content)
+        store_v.setContentsMargins(32, 28, 32, 28)
+        store_v.setSpacing(16)
+        store_scroll.setWidget(store_content)
+        store_page_layout = QVBoxLayout(store_page)
+        store_page_layout.setContentsMargins(0, 0, 0, 0)
+        store_page_layout.addWidget(store_scroll)
+        v = store_v
+        v.addWidget(_section_label(tr("settings_layout_section")))
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel(tr("settings_layout_preset")))
+        self._preset_combo = QComboBox()
+        self._preset_combo.setObjectName("settingsCombo")
+        for name in nav_layout.PRESET_ORDER:
+            self._preset_combo.addItem(tr(f"layout_preset_{name}"), name)
+        self._preset_combo.addItem(tr("layout_preset_custom"), "custom")
+        preset_row.addWidget(self._preset_combo)
+        preset_row.addStretch()
+        v.addLayout(preset_row)
+
+        pos_row = QHBoxLayout()
+        pos_row.addWidget(QLabel(tr("settings_nav_position")))
+        self._nav_pos_combo = QComboBox()
+        self._nav_pos_combo.setObjectName("settingsCombo")
+        for key in ("top", "left", "right", "bottom"):
+            self._nav_pos_combo.addItem(tr(f"settings_nav_pos_{key}"), key)
+        idx = self._nav_pos_combo.findData(app_settings.get("nav_position", "top"))
+        self._nav_pos_combo.setCurrentIndex(max(idx, 0))
+        pos_row.addWidget(self._nav_pos_combo)
+        pos_row.addStretch()
+        v.addLayout(pos_row)
+
+        self._chk_nav_labels = QCheckBox(tr("settings_nav_show_labels"))
+        self._chk_nav_labels.setChecked(app_settings.get_bool("nav_labels"))
+        v.addWidget(self._chk_nav_labels)
+
+        align_row = QHBoxLayout()
+        align_row.addWidget(QLabel(tr("settings_nav_align")))
+        self._nav_align_combo = QComboBox()
+        self._nav_align_combo.setObjectName("settingsCombo")
+        for key in ("center", "left"):
+            self._nav_align_combo.addItem(tr(f"settings_nav_align_{key}"), key)
+        align_row.addWidget(self._nav_align_combo)
+        align_row.addStretch()
+        v.addLayout(align_row)
+
+        cat_row = QHBoxLayout()
+        cat_row.addWidget(QLabel(tr("settings_cat_mode")))
+        self._cat_mode_combo = QComboBox()
+        self._cat_mode_combo.setObjectName("settingsCombo")
+        for key in ("home", "nav", "bottom"):
+            self._cat_mode_combo.addItem(tr(f"settings_cat_mode_{key}"), key)
+        cidx = self._cat_mode_combo.findData(app_settings.get("cat_nav_mode", "home"))
+        self._cat_mode_combo.setCurrentIndex(max(cidx, 0))
+        cat_row.addWidget(self._cat_mode_combo)
+        cat_row.addStretch()
+        v.addLayout(cat_row)
+
+        catbar_row = QHBoxLayout()
+        catbar_row.addWidget(QLabel(tr("settings_cat_bar_icons")))
+        self._cat_bar_icons_combo = QComboBox()
+        self._cat_bar_icons_combo.setObjectName("settingsCombo")
+        for key in ("off", "on", "auto"):
+            self._cat_bar_icons_combo.addItem(tr(f"settings_cat_bar_icons_{key}"), key)
+        catbar_row.addWidget(self._cat_bar_icons_combo)
+        catbar_row.addStretch()
+        v.addLayout(catbar_row)
+
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(QLabel(tr("settings_nav_scale")))
+        self._nav_scale_combo = QComboBox()
+        self._nav_scale_combo.setObjectName("settingsCombo")
+        for sc in ("1", "1.25", "1.5", "1.75", "2"):
+            self._nav_scale_combo.addItem(f"{sc}x", sc)
+        sidx = self._nav_scale_combo.findData(app_settings.get("nav_scale", "1"))
+        self._nav_scale_combo.setCurrentIndex(max(sidx, 0))
+        # Solo disponible sin etiquetas; con etiquetas la barra es 1x.
+        self._nav_scale_combo.setEnabled(not self._chk_nav_labels.isChecked())
+        scale_row.addWidget(self._nav_scale_combo)
+        scale_row.addStretch()
+        v.addLayout(scale_row)
+
+        self._sync_layout_widgets()
+
+        layout_hint = QLabel(tr("settings_layout_hint"))
+        layout_hint.setObjectName("sectionSub")
+        layout_hint.setWordWrap(True)
+        v.addWidget(layout_hint)
+        v.addStretch()
+        v = general_v
 
         # Comportamiento general
         v.addWidget(_section_label(tr("settings_behavior_section")))
@@ -539,10 +634,18 @@ class SettingsPage(QWidget):
         v.addStretch()
 
         tabs.addTab(general_page, tr("settings_tab_general"))
+        tabs.addTab(store_page, tr("settings_tab_store"))
         tabs.addTab(package_page, tr("settings_tab_packages"))
 
         # Guardado automático: no hay botón ni línea divisora inferior.
         self._lang_combo.currentIndexChanged.connect(self._on_auto_save)
+        self._nav_pos_combo.currentIndexChanged.connect(self._on_auto_save)
+        self._chk_nav_labels.toggled.connect(self._on_nav_labels_toggled)
+        self._nav_scale_combo.currentIndexChanged.connect(self._on_auto_save)
+        self._cat_mode_combo.currentIndexChanged.connect(self._on_auto_save)
+        self._nav_align_combo.currentIndexChanged.connect(self._on_auto_save)
+        self._cat_bar_icons_combo.currentIndexChanged.connect(self._on_auto_save)
+        self._preset_combo.activated.connect(self._on_preset_changed)
         for checkbox in (
             self._chk_flatpak,
             self._chk_dev_pkgs,
@@ -679,6 +782,36 @@ class SettingsPage(QWidget):
                 tr("settings_flatpak_remote_error_title"),
                 tr("settings_flatpak_remote_error_body", error=message),
             )
+
+    def _on_nav_labels_toggled(self, checked: bool) -> None:
+        """Con etiquetas la barra se ve a 1x y el selector se desactiva (la escala elegida se conserva)."""
+        self._nav_scale_combo.setEnabled(not checked)
+        self._on_save()
+
+    def _sync_layout_widgets(self) -> None:
+        cur = nav_layout.current()
+        pairs = ((self._nav_pos_combo, cur["nav_position"]),
+                 (self._nav_align_combo, cur["nav_align"]),
+                 (self._cat_mode_combo, cur["cat_nav_mode"]),
+                 (self._cat_bar_icons_combo, cur["cat_bar_icons"]),
+                 (self._preset_combo, nav_layout.detect()))
+        for combo, value in pairs:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(max(combo.findData(value), 0))
+            combo.blockSignals(False)
+        self._chk_nav_labels.blockSignals(True)
+        self._chk_nav_labels.setChecked(cur["nav_labels"])
+        self._chk_nav_labels.blockSignals(False)
+        self._nav_align_combo.setEnabled(cur["nav_position"] in ("top", "bottom"))
+        self._cat_bar_icons_combo.setEnabled(cur["cat_nav_mode"] == "bottom")
+        self._nav_scale_combo.setEnabled(not cur["nav_labels"])
+
+    def _on_preset_changed(self, *_args) -> None:
+        name = self._preset_combo.currentData()
+        if name in nav_layout.PRESETS:
+            nav_layout.apply(nav_layout.PRESETS[name])
+            self._sync_layout_widgets()
+            self.layout_changed.emit()
 
     def _on_auto_save(self, *_args) -> None:
         self._on_save()
@@ -823,6 +956,15 @@ class SettingsPage(QWidget):
         app_settings.set_bool("show_dev_packages", self._chk_dev_pkgs.isChecked())
         app_settings.set_bool("omit_multilib", self._chk_omit_multilib.isChecked())
         app_settings.set_bool("show_update_status", self._chk_update_status.isChecked())
+        nav_layout.apply({
+            "nav_position": self._nav_pos_combo.currentData() or "top",
+            "nav_labels": self._chk_nav_labels.isChecked(),
+            "nav_align": self._nav_align_combo.currentData() or "center",
+            "cat_nav_mode": self._cat_mode_combo.currentData() or "home",
+            "cat_bar_icons": self._cat_bar_icons_combo.currentData() or "off",
+        })
+        self._sync_layout_widgets()
+        app_settings.set_value("nav_scale", self._nav_scale_combo.currentData() or "1")
         app_settings.set_bool("confirm_before_remove", self._chk_confirm_remove.isChecked())
         app_settings.set_bool("confirm_before_install", self._chk_confirm_install.isChecked())
         app_settings.set_bool("check_updates_on_startup", self._chk_check_startup.isChecked())
@@ -842,6 +984,7 @@ class SettingsPage(QWidget):
 
         # Emitir señal de fuentes aunque no haya reinicio
         self.sources_changed.emit()
+        self.layout_changed.emit()
 
         if lang_changed:
             self._ask_restart(new_lang)

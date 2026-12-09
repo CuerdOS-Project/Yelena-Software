@@ -88,20 +88,44 @@ def _ipc_start_server(window: "MainWindow") -> None:
     t.start()
 
 
-def _ipc_dispatch(window: "MainWindow", cmd: str) -> None:
-    from PySide6.QtCore import QTimer as _QT
+from PySide6.QtCore import QObject as _QObject, Signal as _Signal
 
-    if cmd == "show-updates":
-        _QT.singleShot(0, window.raise_and_show_updates)
-    elif cmd == "show":
-        # Traer la ventana al frente tal cual está (sin forzar la
-        # navegación a Actualizaciones): usado cuando se relanza la app
-        # normalmente (icono de escritorio, terminal) y ya hay una
-        # instancia corriendo, a diferencia del applet, que sí quiere
-        # saltar directo a Actualizaciones.
-        _QT.singleShot(0, window.raise_only)
-    elif cmd == "reload":
-        _QT.singleShot(0, window.reload_from_applet)
+
+class _IpcBridge(_QObject):
+    """Lleva los comandos del hilo IPC al hilo de la GUI.
+
+    QTimer.singleShot llamado desde un hilo Python sin event loop nunca se
+    dispara; una Signal sí se entrega (por cola) en el hilo del receptor.
+    """
+    command = _Signal(str)
+
+    def __init__(self, window: "MainWindow"):
+        super().__init__(window)
+        self._window = window
+        self.command.connect(self._run)
+
+    def _run(self, cmd: str) -> None:
+        w = self._window
+        if cmd == "show-updates":
+            w.raise_and_show_updates()
+        elif cmd == "show":
+            # Traer la ventana al frente sin forzar la navegación.
+            w.raise_only()
+        elif cmd == "reload":
+            w.reload_from_applet()
+
+
+_ipc_bridge = None
+
+
+def _ipc_init_bridge(window: "MainWindow") -> None:
+    global _ipc_bridge
+    _ipc_bridge = _IpcBridge(window)
+
+
+def _ipc_dispatch(window: "MainWindow", cmd: str) -> None:
+    if _ipc_bridge is not None:
+        _ipc_bridge.command.emit(cmd)
 
 
 def _find_icon_path() -> str:
@@ -135,7 +159,7 @@ def main():
 
     # Debe coincidir con el nombre del .desktop para que el compositor
     QCoreApplication.setApplicationName("yl-soft")
-    QCoreApplication.setApplicationVersion("1.2")
+    QCoreApplication.setApplicationVersion("1.3")
     QCoreApplication.setOrganizationName("CuerdOS")
 
     app = QApplication(sys.argv)
@@ -164,7 +188,7 @@ def main():
                 app.setWindowIcon(icon)
                 break
 
-    window = MainWindow()
+    window = MainWindow(skip_startup_sync=opts["updates"])
 
     # Las excepciones inesperadas se registran y se reportan en la barra de
     # estado, sin terminar el event loop de la tienda.
@@ -197,6 +221,7 @@ def main():
 
     window.show()
 
+    _ipc_init_bridge(window)  # en el hilo de la GUI, antes del servidor
     _ipc_start_server(window)
 
     import signal as _signal

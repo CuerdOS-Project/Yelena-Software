@@ -62,5 +62,32 @@ class ProcessStreamTests(unittest.TestCase):
         self.assertTrue(any(kind == "cancelled" for kind, _ in events))
 
 
+class ProcessStreamRobustnessTests(unittest.TestCase):
+    def test_exit_is_reported_even_if_a_descendant_keeps_the_pipe_open(self):
+        # Un hijo en segundo plano hereda stdout; antes la lectura esperaba a que
+        # ese hijo terminara (aquí 20 s) aunque el instalador ya hubiera acabado.
+        started = time.monotonic()
+        events = list(stream_process(
+            ["sh", "-c", "sleep 20 & echo hola; echo adios"],
+            heartbeat_seconds=0.2,
+        ))
+        self.assertLess(time.monotonic() - started, 6.0)
+        output = [value for kind, value in events if kind == "output"]
+        self.assertEqual(output, ["hola", "adios"])
+        self.assertEqual(events[-1], ("exit", 0))
+
+    def test_large_output_is_streamed_completely(self):
+        script = "import sys\nfor i in range(200000): sys.stdout.write('line %d\\n' % i)"
+        events = stream_process([sys.executable, "-c", script], heartbeat_seconds=0.5)
+        count = 0
+        last = None
+        for kind, value in events:
+            if kind == "output":
+                count += 1
+                last = value
+        self.assertEqual(count, 200000)
+        self.assertEqual(last, "line 199999")
+
+
 if __name__ == "__main__":
     unittest.main()

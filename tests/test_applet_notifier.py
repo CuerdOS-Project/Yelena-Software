@@ -1,42 +1,21 @@
-import sys
 import unittest
-from pathlib import Path
-from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-try:
-    import applet
-except Exception:
-    applet = None
+from backend.applet_protocol import decode_worker_result
 
 
-@unittest.skipIf(applet is None or not applet._HAS_QTDBUS, "PySide6.QtDBus not available")
-class InteractiveNotifierTests(unittest.TestCase):
-    def test_action_signal_connect_includes_receiver(self):
-        class Bus:
-            def __init__(self):
-                self.args = None
+class AppletWorkerResultTests(unittest.TestCase):
+    def test_decodes_json_after_backend_diagnostics(self):
+        result = decode_worker_result(
+            'warning: repo slow\n{"ok": true, "updates": [{"name": "pkg"}], "error": ""}\n'
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["updates"][0]["name"], "pkg")
 
-            def connect(self, *args):
-                self.args = args
-                return True
+    def test_rejects_output_without_result_record(self):
+        self.assertIsNone(decode_worker_result("backend failed\n"))
 
-        class Interface:
-            def isValid(self):
-                return True
-
-        bus = Bus()
-        with mock.patch.object(applet.QDBusConnection, "sessionBus", return_value=bus), \
-             mock.patch.object(applet, "QDBusInterface", return_value=Interface()):
-            notifier = applet._InteractiveNotifier()
-
-        self.assertTrue(notifier.available)
-        self.assertEqual(len(bus.args), 6)
-        self.assertEqual(bus.args[0], "org.freedesktop.Notifications")
-        self.assertEqual(bus.args[3], "ActionInvoked")
-        self.assertIs(bus.args[4], notifier)
-        self.assertEqual(bus.args[5], notifier._on_action_invoked)
+    def test_rejects_non_boolean_status(self):
+        self.assertIsNone(decode_worker_result('{"ok": "yes"}\n'))
 
 
 if __name__ == "__main__":
