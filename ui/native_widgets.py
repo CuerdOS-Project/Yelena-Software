@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import (
-    Qt, QSize, QRectF, QPointF, QEvent,
-    QPropertyAnimation, QEasingCurve, Property, Signal,
+    Qt, QSize, QRectF, QPointF, QEvent, QTimer,
+    QPropertyAnimation, QEasingCurve, Property, Signal, QVariantAnimation,
 )
 from PySide6.QtGui import (
     QPainter, QColor, QBrush, QPen, QPalette, QIcon, QPixmap,
@@ -12,7 +12,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QLabel, QFrame, QPushButton, QWidget, QProgressBar, QHBoxLayout,
-    QVBoxLayout, QApplication, QSizePolicy, QToolTip,
+    QVBoxLayout, QApplication, QSizePolicy, QToolTip, QScrollArea,
     QGraphicsOpacityEffect, QGraphicsDropShadowEffect,
 )
 
@@ -123,6 +123,9 @@ def animate_grid_reflow(widget: QWidget, duration: int = 180) -> None:
 _SYMBOLIC_CACHE: dict[tuple, QIcon] = {}
 
 
+from core.svg_icons import has_svg, svg_pixmap  # noqa: E402
+
+
 def _stroke_pen(color: QColor, width: float = 1.6) -> QPen:
     pen = QPen(color, width)
     pen.setCapStyle(Qt.RoundCap)
@@ -186,6 +189,11 @@ def _paint_symbolic(painter: QPainter, kind: str, rect: QRectF, color: QColor) -
         m = w * 0.20
         painter.drawLine(QPointF(cx - m, cy - m), QPointF(cx + m, cy + m))
         painter.drawLine(QPointF(cx + m, cy - m), QPointF(cx - m, cy + m))
+
+    elif kind == "menu":
+        for dy in (-0.28, 0.0, 0.28):
+            yy = cy + h * dy
+            painter.drawLine(QPointF(x + w * 0.12, yy), QPointF(x + w * 0.88, yy))
 
     elif kind == "view_list":
         for i, dy in enumerate((-0.28, 0.0, 0.28)):
@@ -408,14 +416,18 @@ def symbolic_icon(kind: str, color: "QColor | None" = None, size: int = 18) -> Q
     cached = _SYMBOLIC_CACHE.get(key)
     if cached is not None:
         return cached
-    phys = max(1, round(size * dpr))
-    pm = QPixmap(phys, phys)
-    pm.fill(Qt.transparent)
-    pm.setDevicePixelRatio(dpr)
-    painter = QPainter(pm)
-    margin = size * 0.12
-    _paint_symbolic(painter, kind, QRectF(margin, margin, size - 2 * margin, size - 2 * margin), color)
-    painter.end()
+    if has_svg(kind):
+        # Fuente única: resources/icons/symbols.json (SVG, sin glifos Unicode)
+        pm = svg_pixmap(kind, size, color.name(), dpr, color.alphaF())
+    else:
+        phys = max(1, round(size * dpr))
+        pm = QPixmap(phys, phys)
+        pm.fill(Qt.transparent)
+        pm.setDevicePixelRatio(dpr)
+        painter = QPainter(pm)
+        margin = size * 0.12
+        _paint_symbolic(painter, kind, QRectF(margin, margin, size - 2 * margin, size - 2 * margin), color)
+        painter.end()
     icon = QIcon(pm)
     _SYMBOLIC_CACHE[key] = icon
     return icon
@@ -798,10 +810,22 @@ class CountBadge(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._count = 0
+        self._compact = False
         self._color = QColor(STATUS_COLORS["green"])
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         _pt(self, 8, bold=True)
         self.setVisible(False)
+
+    def set_compact(self, compact: bool) -> None:
+        """Versión reducida (fuente y píldora menores) para cuando el
+        contador va superpuesto dentro de una pestaña con poco espacio."""
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        _pt(self, 7 if compact else 8, bold=True)
+        self.updateGeometry()
+        self.update()
 
     def set_count(self, count: int, color_hex: str | None = None) -> None:
         if color_hex:
@@ -819,6 +843,9 @@ class CountBadge(QWidget):
 
     def sizeHint(self) -> QSize:
         fm = self.fontMetrics()
+        if self._compact:
+            return QSize(max(fm.horizontalAdvance(self._text()) + 8, 15),
+                         max(fm.height(), 14))
         return QSize(max(fm.horizontalAdvance(self._text()) + 12, 20),
                      max(fm.height() + 2, 18))
 
@@ -1194,12 +1221,106 @@ class TopBarWidget(QWidget):
 
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def motion_enabled() -> bool:
+    """Animaciones de interfaz activas (ajuste ``ui_animations`` o variable
+    de entorno ``YL_NO_ANIM=1`` para desactivarlas)."""
+    import os
+    if os.environ.get("YL_NO_ANIM"):
+        return False
+    try:
+        import core.settings as _settings
+        value = _settings.get("ui_animations", "true")
+        return str(value).lower() not in ("false", "0", "no", "off")
+    except Exception:
+        return True
+
+
+_QWIDGETSIZE_MAX = 16777215
+
+
+def slide_visible(widget: QWidget, show: bool, duration: int = 200,
+                  animate: bool = True) -> None:
+    """Muestra u oculta ``widget`` deslizando su altura (con rebote suave al
+    abrir). Sin ventana visible o con animaciones desactivadas, cambia al
+    instante. ``widget._slide_shown`` refleja de inmediato el estado objetivo."""
+    if getattr(widget, "_slide_shown", None) is None:
+        widget._slide_shown = widget.isVisible()
+    anim = getattr(widget, "_slide_anim", None)
+    if anim is not None:
+        anim.stop()
+    widget._slide_shown = show
+    animate = (animate and motion_enabled() and widget.window() is not None
+               and widget.window().isVisible()
+               and widget.parentWidget() is not None)
+    if show and widget.isVisible() and widget.maximumHeight() == _QWIDGETSIZE_MAX:
+        return
+    if not show and not widget.isVisible():
+        return
+    if not animate:
+        widget.setMaximumHeight(_QWIDGETSIZE_MAX)
+        widget.setVisible(show)
+        return
+    if anim is None:
+        anim = QVariantAnimation(widget)
+        anim.valueChanged.connect(lambda v, w=widget: w.setMaximumHeight(int(v)))
+        anim.finished.connect(lambda w=widget: _slide_done(w))
+        widget._slide_anim = anim
+    if show:
+        widget.setMaximumHeight(0)
+        widget.setVisible(True)
+        target = max(1, widget.sizeHint().height())
+        start = 0
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+    else:
+        start = widget.height()
+        target = 0
+        anim.setEasingCurve(QEasingCurve.InCubic)
+    anim.setDuration(duration)
+    anim.setStartValue(start)
+    anim.setEndValue(target)
+    anim.start()
+
+
+def _slide_done(widget: QWidget) -> None:
+    widget.setMaximumHeight(_QWIDGETSIZE_MAX)
+    if not getattr(widget, "_slide_shown", True):
+        widget.setVisible(False)
+
+
+def fade_in(widget: QWidget, duration: int = 170) -> None:
+    """Aparición con fundido suave; el efecto se retira al terminar para no
+    penalizar el repintado de la página."""
+    if not (motion_enabled() and widget.isVisible()):
+        return
+    old = getattr(widget, "_fade_anim", None)
+    if old is not None:
+        old.stop()
+    effect = QGraphicsOpacityEffect(widget)
+    effect.setOpacity(0.0)
+    widget.setGraphicsEffect(effect)
+    anim = QPropertyAnimation(effect, b"opacity", widget)
+    anim.setDuration(duration)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.setEasingCurve(QEasingCurve.OutCubic)
+
+    def _done(w=widget, e=effect):
+        if w.graphicsEffect() is e:
+            w.setGraphicsEffect(None)
+    anim.finished.connect(_done)
+    widget._fade_anim = anim
+    anim.start()
+
+
 class NavButton(QPushButton):
     """Botón de navegación transparente hasta que se activa.
 
     Los botones no seleccionados muestran solo su contenido (icono/texto),
     sin una placa de botón permanente. La pestaña seleccionada usa el color
     de acento de la paleta y el hover un tinte suave del mismo color.
+
+    ``animate_to`` cambia ancho y etiqueta con una transición: al ampliar,
+    el texto se va revelando letra a letra; al reducir, se va recortando.
     """
 
     def __init__(self, *args, **kwargs):
@@ -1217,6 +1338,73 @@ class NavButton(QPushButton):
         self._hover_anim = QPropertyAnimation(self._hover_effect, b"opacity", self)
         self._hover_anim.setDuration(140)
         self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._w_anim = None
+        self._w_target = None
+        self._w_label = ""
+        # Barras laterales de estilo tienda: icono y texto pegados a la
+        # izquierda (se rellena con espacios para no tocar el estilo nativo).
+        self._left_pad = False
+
+    def _put_text(self, text: str, width: int) -> None:
+        if self._left_pad and text.strip():
+            fm = self.fontMetrics()
+            icon_w = self.iconSize().width() + 6 if not self.icon().isNull() else 0
+            free = width - 28 - icon_w - fm.horizontalAdvance(text)
+            space = max(1, fm.horizontalAdvance(" "))
+            if free > space:
+                text = text + " " * int(free / space)
+        self.setText(text)
+
+    # --- transición de ancho + etiqueta ---------------------------------
+
+    def animate_to(self, width: int, text: str, duration: int = 230,
+                   from_width: int | None = None) -> None:
+        if (width, text) == self._w_target:
+            return
+        self._w_target = (width, text)
+        if text.strip():
+            self._w_label = text
+        if self._w_anim is not None:
+            self._w_anim.stop()
+        start = from_width if from_width is not None else self.width()
+        if (not self.isVisible() or not motion_enabled()
+                or start == width or start <= 0 and from_width is None):
+            self.setFixedWidth(width)
+            self._put_text(text, width)
+            return
+        if self._w_anim is None:
+            self._w_anim = QVariantAnimation(self)
+            self._w_anim.setEasingCurve(QEasingCurve.OutCubic)
+            self._w_anim.valueChanged.connect(self._on_w_frame)
+            self._w_anim.finished.connect(self._on_w_done)
+        self.setFixedWidth(start)
+        self._w_anim.setDuration(duration)
+        self._w_anim.setStartValue(start)
+        self._w_anim.setEndValue(width)
+        self._w_anim.start()
+
+    def _reveal(self, label: str, width: int) -> str:
+        icon_w = self.iconSize().width() if not self.icon().isNull() else 0
+        avail = width - icon_w - 22
+        if avail <= 0:
+            return ""
+        fm = self.fontMetrics()
+        for n in range(len(label), 0, -1):
+            if fm.horizontalAdvance(label[:n]) <= avail:
+                part = label[:n]
+                return part if part.strip() else ""
+        return ""
+
+    def _on_w_frame(self, value) -> None:
+        width = int(value)
+        self.setFixedWidth(width)
+        self.setText(self._reveal(self._w_label, width))
+
+    def _on_w_done(self) -> None:
+        if self._w_target is not None:
+            width, text = self._w_target
+            self.setFixedWidth(width)
+            self._put_text(text, width)
 
     def _animate_hover(self, opacity: float) -> None:
         self._hover_anim.stop()
@@ -1539,37 +1727,268 @@ class CategoryPill(TintedLabel):
         self.set_tint_color(QColor(colors[0]))
 
 
+class SmoothScrollArea(QScrollArea):
+    """QScrollArea con desplazamiento suave con la rueda: cada muesca
+    anima hacia un destino acumulado (en vez de saltar de golpe) y se
+    mueve un tramo cómodo. Los touchpads (pixelDelta) se siguen 1:1."""
+
+    STEP_PX = 110        # píxeles por muesca de rueda (120 de angleDelta)
+    DURATION_MS = 170
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._target = None
+        self._anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.setDuration(self.DURATION_MS)
+        self._anim.finished.connect(self._reset_target)
+        self.verticalScrollBar().setSingleStep(40)
+        # Bandera global "hay scroll en curso" (ver attach_hover_lift).
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.setInterval(160)
+        self._idle_timer.timeout.connect(lambda: _set_scrolling(False))
+        self.verticalScrollBar().valueChanged.connect(self._mark_scrolling)
+
+    def _mark_scrolling(self, _value=0) -> None:
+        _set_scrolling(True)
+        self._idle_timer.start()
+
+    def _reset_target(self) -> None:
+        self._target = None
+
+    def wheelEvent(self, event) -> None:
+        bar = self.verticalScrollBar()
+        if event.modifiers() & Qt.ControlModifier or bar.maximum() <= 0:
+            super().wheelEvent(event)
+            return
+        pixel = event.pixelDelta().y()
+        if pixel:                       # touchpad: seguimiento directo
+            self._anim.stop()
+            self._target = None
+            bar.setValue(bar.value() - pixel)
+            event.accept()
+            return
+        notches = event.angleDelta().y() / 120.0
+        if not notches:
+            super().wheelEvent(event)
+            return
+        base = self._target if (self._target is not None
+                                and self._anim.state() == QPropertyAnimation.Running) else bar.value()
+        target = max(bar.minimum(), min(bar.maximum(), int(base - notches * self.STEP_PX)))
+        self._target = target
+        self._anim.stop()
+        self._anim.setStartValue(bar.value())
+        self._anim.setEndValue(target)
+        self._anim.start()
+        event.accept()
+
+
+class CategoryHero(QFrame):
+    """Banner grande de la página de categoría: degradado con el color de
+    la categoría, anillos y brillo decorativos, el icono de la categoría
+    como marca de agua gigante, título, frase descriptiva y contador de
+    apps. Reutiliza los mismos recursos que el tile (SVG + pareja de
+    colores), así que cada categoría tiene su propia identidad."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(150)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._c1 = QColor("#6366F1")
+        self._c2 = QColor("#4347B0")
+        self._svg = ""
+        self._mark = QPixmap()
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(28, 20, 28, 20)
+        row.setSpacing(20)
+
+        self._chip = TintedLabel(radius=20.0, tint=0.30, border=0.0)
+        self._chip.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._chip.setFixedSize(76, 76)
+        self._chip.setAlignment(Qt.AlignCenter)
+        row.addWidget(self._chip, alignment=Qt.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        self._title = QLabel()
+        tf = self._title.font()
+        tf.setBold(True)
+        tf.setPointSizeF(tf.pointSizeF() * 2.3)
+        self._title.setFont(tf)
+        self._tagline = QLabel()
+        self._tagline.setWordWrap(True)
+        self._tagline.setMaximumWidth(520)
+        pf = self._tagline.font()
+        pf.setPointSizeF(pf.pointSizeF() * 1.05)
+        self._tagline.setFont(pf)
+        self._count = TintedLabel(radius=1000.0, tint=0.22, border=0.3)
+        self._count.setContentsMargins(14, 3, 14, 3)
+        cf = self._count.font()
+        cf.setBold(True)
+        self._count.setFont(cf)
+        for w in (self._title, self._tagline, self._count):
+            w.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        col.addStretch(1)
+        col.addWidget(self._title)
+        col.addWidget(self._tagline)
+        col.addSpacing(6)
+        col.addWidget(self._count, alignment=Qt.AlignLeft)
+        col.addStretch(1)
+        row.addLayout(col, stretch=1)
+
+        self._fade = None
+
+    def set_category(self, title: str, tagline: str, count_text: str,
+                     colors: tuple[str, str], icon_svg: str) -> None:
+        self._c1, self._c2 = QColor(colors[0]), QColor(colors[1])
+        self._svg = icon_svg
+        self._title.setText(title)
+        self._tagline.setText(tagline)
+        self._count.setText(count_text)
+        self._count.set_tint_color(self._c1)
+        self._chip.set_tint_color(self._c1)
+
+        dark = self.palette().color(QPalette.Window).lightness() < 128
+        accent = self._c1 if dark else self._c2
+        icon = svg_icon(icon_svg.replace("#FFFFFF", accent.name()), 44)
+        if not icon.isNull():
+            self._chip.setPixmap(icon.pixmap(QSize(44, 44)))
+        mark = svg_icon(icon_svg.replace("#FFFFFF", self._c1.name()), 220)
+        self._mark = mark.pixmap(QSize(220, 220))
+        self.update()
+        # Entrada suave al cambiar de categoría. El efecto de opacidad se
+        # quita al terminar: dejarlo puesto obliga a repintar el banner
+        # entero en un búfer en cada fotograma del scroll y lo hace ir a tirones.
+        if self._fade is not None:
+            self._fade.stop()
+        fx = QGraphicsOpacityEffect(self)
+        fx.setOpacity(0.0)
+        self.setGraphicsEffect(fx)
+        anim = QPropertyAnimation(fx, b"opacity", self)
+        anim.setDuration(380)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.finished.connect(lambda: self.setGraphicsEffect(None))
+        self._fade = anim
+        anim.start()
+
+    def setCount(self, count_text: str) -> None:
+        self._count.setText(count_text)
+
+    def paintEvent(self, _event) -> None:
+        from PySide6.QtGui import QRadialGradient
+        window = self.palette().color(QPalette.Window)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(r, 22, 22)
+        p.setClipPath(path)
+
+        grad = QLinearGradient(r.topLeft(), r.bottomRight())
+        grad.setColorAt(0.0, blend(window, self._c1, 0.34))
+        grad.setColorAt(0.55, blend(window, self._c2, 0.18))
+        grad.setColorAt(1.0, blend(window, self._c1, 0.08))
+        p.fillPath(path, grad)
+
+        # Brillo suave detrás del icono grande (lado derecho).
+        cx, cy = r.right() - r.height() * 0.55, r.center().y()
+        glow = QRadialGradient(QPointF(cx, cy), r.height() * 1.1)
+        g0 = QColor(self._c1); g0.setAlpha(110)
+        g1 = QColor(self._c1); g1.setAlpha(0)
+        glow.setColorAt(0.0, g0)
+        glow.setColorAt(1.0, g1)
+        p.fillRect(r, glow)
+
+        # Anillos concéntricos decorativos.
+        for i, rad in enumerate((r.height() * 0.55, r.height() * 0.85, r.height() * 1.15)):
+            ring = QColor(self._c1)
+            ring.setAlpha(60 - i * 16)
+            p.setPen(QPen(ring, 1.4))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), rad, rad)
+
+        # Icono de la categoría como marca de agua gigante, inclinado.
+        if not self._mark.isNull():
+            p.save()
+            p.setOpacity(0.22)
+            p.translate(cx, cy)
+            p.rotate(-12)
+            sz = min(r.height() * 1.25, 220)
+            p.drawPixmap(QRectF(-sz / 2, -sz / 2, sz, sz).toRect(), self._mark)
+            p.restore()
+
+        p.setClipping(False)
+        p.setPen(QPen(blend(window, self._c1, 0.55), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r, 22, 22)
+        p.end()
+
+
+# Mientras se hace scroll, las tarjetas no estrenan sombra: el contenido se
+# mueve bajo el puntero y dispararía cientos de enter/leave con efectos.
+_SCROLLING = False
+
+
+def _set_scrolling(active: bool) -> None:
+    global _SCROLLING
+    _SCROLLING = active
+
+
 def attach_hover_lift(widget: QWidget, max_blur: float = 26.0) -> None:
-    """Sombra suave que crece/encoje con una animación corta al pasar
+    """Sombra suave que crece/encoge con una animación corta al pasar
     el mouse — un detalle ligero de "elevación" para tarjetas y tiles,
-    sin tocar el layout (no mueve ni redimensiona el widget)."""
-    effect = QGraphicsDropShadowEffect(widget)
-    effect.setColor(QColor(0, 0, 0, 90))
-    effect.setOffset(0, 2)
-    effect.setBlurRadius(0)
-    widget.setGraphicsEffect(effect)
+    sin tocar el layout (no mueve ni redimensiona el widget).
 
-    anim = QPropertyAnimation(effect, b"blurRadius", widget)
-    anim.setDuration(150)
-    anim.setEasingCurve(QEasingCurve.OutCubic)
-    widget._hover_lift_anim = anim
-    widget._hover_lift_effect = effect
+    Rendimiento: un QGraphicsEffect permanente obliga a pintar cada
+    tarjeta en un pixmap aparte y frena el scroll cuando hay cientos. Por
+    eso el efecto solo existe mientras el puntero está encima (y no se
+    crea durante el scroll); al salir se anima a 0 y se elimina."""
+    state = {"effect": None, "anim": None}
 
-    def _animate_to(value: float):
-        anim.stop()
+    def _drop_effect():
+        if state["effect"] is not None:
+            widget.setGraphicsEffect(None)   # Qt destruye el efecto
+            state["effect"] = None
+            state["anim"] = None
+
+    def _animate_to(value: float, remove_when_done: bool):
+        effect = state["effect"]
+        if effect is None:
+            return
+        anim = state["anim"]
+        if anim is not None:
+            anim.stop()
+        anim = QPropertyAnimation(effect, b"blurRadius", widget)
+        anim.setDuration(150)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
         anim.setStartValue(effect.blurRadius())
         anim.setEndValue(value)
+        if remove_when_done:
+            anim.finished.connect(_drop_effect)
+        state["anim"] = anim
         anim.start()
 
     orig_enter = widget.enterEvent
     orig_leave = widget.leaveEvent
 
     def _enter(event):
-        _animate_to(max_blur)
+        if not _SCROLLING:
+            if state["effect"] is None:
+                effect = QGraphicsDropShadowEffect(widget)
+                effect.setColor(QColor(0, 0, 0, 90))
+                effect.setOffset(0, 2)
+                effect.setBlurRadius(0)
+                widget.setGraphicsEffect(effect)
+                state["effect"] = effect
+            _animate_to(max_blur, False)
         orig_enter(event)
 
     def _leave(event):
-        _animate_to(0.0)
+        _animate_to(0.0, True)
         orig_leave(event)
 
     widget.enterEvent = _enter

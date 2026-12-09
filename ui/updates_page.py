@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import os
 import signal
 import subprocess
@@ -20,20 +21,24 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QProgressBar, QTextEdit, QFrame, QMessageBox, QDialog,
-    QStyle, QStackedWidget, QScrollArea,
+    QStyle, QStackedWidget, QScrollArea, QToolButton, QMenu, QSizePolicy,
 )
 
 from core.i18n import tr
+from core.svg_icons import svg_data_uri
 import core.settings as app_settings
-from backend import appimage_backend, notifier
+from backend import am_self, appimage_backend, notifier
 from backend.update_status import update_status
 from backend.models import Package, PackageSource
 from backend.blacklist import is_blacklisted
+from backend.update_progress import UpdateProgress
 from backend.update_activity import (
     begin_system_update,
     end_system_update,
     is_system_update_active,
 )
+from backend.check_lock import is_busy as is_update_check_busy
+from backend.op_gate import op_gate
 from backend.update_groups import (
     GROUP_ORDER as _UPDATE_GROUP_ORDER,
     GROUP_TRANSLATION_KEYS as _UPDATE_GROUP_TRANSLATION_KEYS,
@@ -41,8 +46,10 @@ from backend.update_groups import (
 )
 from backend import xbps_error_handler as _xbps_err
 from .native_widgets import AlertBanner, symbolic_icon, themed_icon
-from .theme import Surface, blend, mono_font, scaled_font, semantic_color, set_text_color
+from .theme import Surface, blend, mark_terminal, mono_font, scaled_font, semantic_color, set_text_color
 from .chibi_widget import ChibiImage
+from .updating_overlay import UpdatingOverlay
+from .radar_widget import RadarView
 
 # Backend imports
 try:
@@ -112,7 +119,7 @@ _badge_icon_cache: dict = {}
 
 
 _BADGE_GLYPH_KINDS = {"F": "box", "A": "save", "!": "exclamation",
-                      "▲": "arrow_up", "⟳": "reload"}
+                      "arrow_up": "arrow_up", "reload": "reload"}
 
 
 def _make_badge_icon(glyph: str, bg_hex: str, size: int = 18) -> QIcon:
@@ -146,7 +153,14 @@ def _make_badge_icon(glyph: str, bg_hex: str, size: int = 18) -> QIcon:
 # apiladas, tipo, arch, checkbox) — reemplaza la vieja fila de
 # QTableWidget para acercarse al diagrama: cada paquete es un bloque,
 # no una fila de grilla plana.
+_LIST_WIDTH = 640
+
+
 class UpdateRow(QFrame):
+    """Fila estilo GNOME Software: icono, nombre y "versión → versión" en
+    dos líneas. La arquitectura y el tipo pasan al tooltip; solo se marcan
+    a la derecha las críticas y los orígenes distintos (Flatpak/AppImage)."""
+
     toggled = Signal()
 
     def __init__(self, upd: dict, locked: bool, is_crit: bool, parent=None):
@@ -158,26 +172,25 @@ class UpdateRow(QFrame):
         self.setCursor(Qt.PointingHandCursor if not locked else Qt.ArrowCursor)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(12, 8, 12, 8)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(14)
 
         try:
             from .icon_widget import AppIconWidget
-            # icon_name viene del backend (alias conocido o nombre del
-            # paquete tal cual, ver _guess_icon / app-id de flatpak); si el
-            # tema activo no tiene ese icono concreto, AppIconWidget cae
-            # sola al icono genérico de paquete y, en último caso, a la
-            # inicial con degradado — nunca queda vacío.
+            # icon_name viene del backend; AppIconWidget cae sola al icono
+            # genérico o a la inicial con degradado si el tema no lo trae.
             icon = AppIconWidget(
                 upd.get("name", "?"),
                 icon_name=upd.get("icon_name", "") or "",
-                size=32, radius=8,
+                size=40, radius=10,
             )
         except Exception:
             icon = QLabel("")
-            icon.setFixedSize(32, 32)
+            icon.setFixedSize(40, 40)
         root.addWidget(icon)
 
+        text_box = QVBoxLayout()
+        text_box.setSpacing(2)
         name_lbl = QLabel(upd.get("name", "Unknown"))
         name_lbl.setObjectName("cardAppName")
         if is_crit:
@@ -187,61 +200,52 @@ class UpdateRow(QFrame):
             set_text_color(name_lbl, semantic_color("error", name_lbl))
         elif locked:
             name_lbl.setForegroundRole(QPalette.PlaceholderText)
-        root.addWidget(name_lbl, stretch=1)
+        text_box.addWidget(name_lbl)
 
-        # Versiones apiladas: actual arriba, nueva abajo (una sola
-        # columna visual, como en el diagrama).
-        ver_box = QVBoxLayout()
-        ver_box.setSpacing(0)
-        cur = upd.get("current_version", "") or "—"
-        if cur in ("Installed", "installed", "-", ""):
-            cur = "—"
+        cur = upd.get("current_version", "") or ""
+        if cur in ("Installed", "installed", "-", "—"):
+            cur = ""
         new_ver = upd.get("new_version", "Available")
         if new_ver == "Available" and upd.get("current_version"):
             new_ver = tr("updates_available_label")
-        cur_lbl = QLabel(cur)
-        cur_lbl.setObjectName("sectionSub")
-        new_lbl = QLabel(new_ver)
-        if locked:
-            new_lbl.setForegroundRole(QPalette.PlaceholderText)
+        if cur:
+            _arrow = svg_data_uri(
+                "arrow_right", self.palette().color(QPalette.PlaceholderText).name())
+            ver_lbl = QLabel(
+                f"{html.escape(cur)}&nbsp;&nbsp;<img src='{_arrow}' width='12' height='12'>"
+                f"&nbsp;&nbsp;{html.escape(new_ver)}")
+            ver_lbl.setTextFormat(Qt.RichText)
         else:
-            set_text_color(new_lbl, semantic_color("success", new_lbl))
-        ver_box.addWidget(cur_lbl)
-        ver_box.addWidget(new_lbl)
-        ver_wrap = QWidget()
-        ver_wrap.setLayout(ver_box)
-        ver_wrap.setFixedWidth(110)
-        root.addWidget(ver_wrap)
+            ver_lbl = QLabel(new_ver)
+        ver_lbl.setObjectName("sectionSub")
+        text_box.addWidget(ver_lbl)
+        root.addLayout(text_box, stretch=1)
 
-        # Tipo: un solo icono por fila (seguridad / normal / flatpak)
         pkg_type_raw = upd.get("type", "unknown")
         if pkg_type_raw == "flatpak":
-            badge_icon = _make_badge_icon("F", "#1ABC9C")
             type_label = tr("updates_type_flatpak")
         elif pkg_type_raw == "appimage":
-            badge_icon = _make_badge_icon("A", "#8E6BBF")
             type_label = tr("updates_type_appimage")
         elif is_crit:
-            badge_icon = _make_badge_icon("!", "#D9534F")
             type_label = tr("updates_type_security")
         else:
-            badge_icon = _make_badge_icon("▲", "#4A90E2")
             type_label = tr("updates_type_normal")
-        type_lbl = QLabel()
-        type_lbl.setPixmap(badge_icon.pixmap(18, 18))
-        type_lbl.setToolTip(type_label)
-        type_lbl.setFixedWidth(28)
-        type_lbl.setAlignment(Qt.AlignCenter)
-        root.addWidget(type_lbl)
 
-        arch_lbl = QLabel(upd.get("arch", "") or "")
-        arch_lbl.setFixedWidth(64)
-        arch_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        if locked:
-            arch_lbl.setForegroundRole(QPalette.PlaceholderText)
-        root.addWidget(arch_lbl)
+        if is_crit:
+            badge = QLabel()
+            badge.setPixmap(_make_badge_icon("!", "#D9534F").pixmap(18, 18))
+            badge.setFixedWidth(24)
+            badge.setAlignment(Qt.AlignCenter)
+            root.addWidget(badge)
+        elif pkg_type_raw in ("flatpak", "appimage"):
+            tag = QLabel("Flatpak" if pkg_type_raw == "flatpak" else "AppImage")
+            tag.setObjectName("sectionSub")
+            root.addWidget(tag)
 
+        arch = upd.get("arch", "") or ""
         tip = tr("updates_col_tooltip_type").format(type=type_label)
+        if arch:
+            tip = f"{tip}\n{arch}"
         if locked:
             tip = f"{tip}\n{tr('updates_critical_lock_tooltip')}"
         self.setToolTip(tip)
@@ -249,8 +253,12 @@ class UpdateRow(QFrame):
     def is_checked(self) -> bool:
         return True
 
+    _divider = True
+
     def paintEvent(self, event):
         super().paintEvent(event)
+        if not self._divider:
+            return
         painter = QPainter(self)
         painter.setPen(self.palette().color(QPalette.Mid))
         y = self.height() - 1
@@ -261,7 +269,84 @@ class UpdateRow(QFrame):
         super().mousePressEvent(event)
 
 
+class _ListCard(QWidget):
+    """Contenedor de las filas: dibuja una única tarjeta redondeada centrada
+    que abarca solo las filas visibles (no el espacio vacío del scroll)."""
+
+    def event(self, e):  # noqa: N802 (Qt override)
+        if e.type() == QEvent.LayoutRequest:
+            self.update()
+        return super().event(e)
+
+    def paintEvent(self, event):  # noqa: N802 (Qt override)
+        lay = self.layout()
+        if lay is None:
+            return
+        m = lay.contentsMargins()
+        h = lay.sizeHint().height() - m.top() - m.bottom()
+        if h <= 4:
+            return
+        w = min(_LIST_WIDTH, self.width())
+        rect = QRectF((self.width() - w) / 2 + 0.5, m.top() + 0.5, w - 1, h - 1)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(self.palette().color(QPalette.Base))
+        p.setPen(QPen(self.palette().color(QPalette.Mid), 1))
+        p.drawRoundedRect(rect, 12, 12)
+        p.end()
+
+
+_PROGRESS_KEYS = {
+    "download": "updates_progress_download",
+    "verify": "updates_progress_verify",
+    "install": "updates_progress_install",
+    "configure": "updates_progress_configure",
+}
+
+# Códigos de salida de pkexec cuando no llegó a ejecutar el programa:
+# 126 = el usuario cerró/canceló el diálogo, 127 = no se pudo autenticar.
+_PKEXEC_AUTH_EXIT_CODES = (126, 127)
+
+
+class _AuthCancelled(Exception):
+    """El usuario canceló (o falló) la autenticación de polkit."""
+
+
+def _is_pkexec_cmd(cmd: list) -> bool:
+    return bool(cmd) and os.path.basename(cmd[0]) == "pkexec"
+
+
+def _pkexec_exec_started(pid: int) -> bool:
+    """True cuando pkexec ya autenticó y pasó a ejecutar el programa.
+
+    pkexec se reemplaza a sí mismo (exec) por el comando elevado una vez
+    aprobada la autenticación, así que mientras el diálogo de polkit está
+    abierto el proceso se sigue llamando ``pkexec``. Si no es legible
+    (el proceso terminó) devuelve False; quien llama vigila el fin del proceso.
+    """
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip() != "pkexec"
+    except OSError:
+        return False
+
+
+def _progress_text(info) -> str:
+    key = _PROGRESS_KEYS.get(info.phase)
+    if not key:
+        return ""
+    return tr(key).format(counter=info.counter, name=info.package)
+
+
+def _is_xbps_install_cmd(cmd: list) -> bool:
+    """``pkexec /usr/bin/xbps-install ...`` (o el binario directo)."""
+    args = cmd[1:] if _is_pkexec_cmd(cmd) else cmd
+    return bool(args) and os.path.basename(args[0]) == "xbps-install"
+
+
 class _Signals(QObject):
+    progress      = Signal(str, int)     # texto del paso actual, % (-1 = indeterminado)
+    auth_granted  = Signal()
     append_output = Signal(str)
     set_status    = Signal(str)
     op_done       = Signal(bool, str, str)
@@ -399,11 +484,11 @@ class _UpToDatePage(QWidget):
         lay.setAlignment(Qt.AlignCenter)
         lay.setSpacing(4)
 
-        chibi = ChibiImage("yel-chibi-updates-non", 240)
+        chibi = ChibiImage("yel-chibi-tablet", 300)
         lay.addWidget(chibi if chibi.available else _UpToDateIllustration(), alignment=Qt.AlignHCenter)
         lay.addSpacing(12)
 
-        self._title = QLabel(tr("updates_up_to_date"))
+        self._title = QLabel(tr("updates_nothing_pending"))
         title_font = self._title.font()
         title_font.setPointSize(title_font.pointSize() + 5)
         title_font.setBold(True)
@@ -414,7 +499,9 @@ class _UpToDatePage(QWidget):
         self._subtitle = QLabel("")
         self._subtitle.setObjectName("sectionSub")
         self._subtitle.setAlignment(Qt.AlignCenter)
-        lay.addWidget(self._subtitle)
+        # Solo ilustración + mensaje: la hora de la última comprobación ya no
+        # se muestra (el widget se conserva oculto por compatibilidad).
+        self._subtitle.hide()
 
         self._timer = QTimer(self)
         self._timer.setInterval(30_000)
@@ -509,10 +596,14 @@ class _SearchingPage(QWidget):
         lay.setAlignment(Qt.AlignCenter)
         lay.setSpacing(4)
 
-        lay.addWidget(_SearchingSvgSpinner(), alignment=Qt.AlignHCenter)
+        self._radar = RadarView()
+        self._spinner = _SearchingSvgSpinner()
+        lay.addWidget(self._radar, alignment=Qt.AlignHCenter)
+        lay.addWidget(self._spinner, alignment=Qt.AlignHCenter)
+        self._spinner.setVisible(False)
         lay.addSpacing(16)
 
-        self._process_mode = False
+        self._mode = "search"
         self._title = QLabel(tr("updates_searching"))
         title_font = self._title.font()
         title_font.setPointSize(title_font.pointSize() + 5)
@@ -526,24 +617,31 @@ class _SearchingPage(QWidget):
         self._subtitle.setAlignment(Qt.AlignCenter)
         lay.addWidget(self._subtitle)
 
-    def set_process_mode(self, process: bool) -> None:
-        """True: hay un proceso en curso ajeno a la búsqueda (applet,
-        sincronización automática...). Cambia solo los textos."""
-        self._process_mode = bool(process)
+    def set_mode(self, mode: str) -> None:
+        """'search': comprobando actualizaciones; 'process': hay una
+        operación ajena en curso; 'loading': leyendo la lista al entrar."""
+        self._mode = mode
+        self._radar.setVisible(mode != "process")
+        self._spinner.setVisible(mode == "process")
         self._retranslate()
 
+    def set_process_mode(self, process: bool) -> None:
+        self.set_mode("process" if process else "search")
+
     def _retranslate(self) -> None:
-        if self._process_mode:
-            self._title.setText(tr("updates_process_running"))
-            self._subtitle.setText(tr("updates_process_running_subtitle"))
+        prefix = {
+            "process": "updates_process_running",
+            "loading": "updates_loading",
+        }.get(self._mode)
+        if prefix:
+            self._title.setText(tr(prefix))
+            self._subtitle.setText(tr(f"{prefix}_subtitle"))
         else:
-            self._title.setText(tr("updates_searching"))
-            self._subtitle.setText(tr("updates_searching_subtitle"))
+            self._title.setText(tr("updates_scanning_flight_area"))
+            self._subtitle.setText(tr("updates_searching"))
 
     def showEvent(self, event):
         super().showEvent(event)
-        # Se retraducen por si el idioma cambió mientras la página no
-        # estaba visible.
         self._retranslate()
 
 
@@ -555,25 +653,29 @@ class _SearchingPage(QWidget):
 _SYSTEM_INLINE_LIMIT = 15
 
 
-class _SuperpackageCard(Surface):
+class _SuperpackageCard(QFrame):
+    """Fila "Superpaquete de renovación del sistema": va al inicio de la
+    lista como una entrada más, sin caja ni fondo propio (hereda el de la
+    tarjeta de la sección)."""
+
     view_details = Signal()
+    _divider = True
 
     def __init__(self, parent=None):
-        super().__init__(parent, radius=10.0, tint=0.12, border=0.33, role=QPalette.Highlight)
+        super().__init__(parent)
+        self.setFixedWidth(_LIST_WIDTH)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(12)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(14)
 
         icon_lbl = QLabel()
-        icon_lbl.setPixmap(_make_badge_icon("⟳", "#61BD95", size=34).pixmap(34, 34))
+        icon_lbl.setPixmap(_make_badge_icon("reload", "#61BD95", size=40).pixmap(40, 40))
         lay.addWidget(icon_lbl)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
         self._title_lbl = QLabel(tr("updates_superpackage_title"))
-        f = self._title_lbl.font()
-        f.setBold(True)
-        self._title_lbl.setFont(f)
+        self._title_lbl.setObjectName("cardAppName")
         text_col.addWidget(self._title_lbl)
         self._subtitle_lbl = QLabel("")
         self._subtitle_lbl.setObjectName("sectionSub")
@@ -588,6 +690,16 @@ class _SuperpackageCard(Surface):
 
     def set_count(self, total: int) -> None:
         self._subtitle_lbl.setText(tr("updates_superpackage_subtitle", total=total))
+
+    def paintEvent(self, event):  # noqa: N802 (Qt override)
+        super().paintEvent(event)
+        if not self._divider:
+            return
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(QPalette.Mid))
+        y = self.height() - 1
+        painter.drawLine(0, y, self.width(), y)
+        painter.end()
 
 
 # ProcessManager
@@ -647,8 +759,17 @@ class UpdatesPage(QWidget):
         self._update_activity_pid: Optional[int] = None
         self._external_sync = False   # sincronización automática de MainWindow
         self._was_active = False
+        # Espera de autenticación (polkit): mientras dura, no hay avioneta ni
+        # "Instalando…"; ver _run_commands / _on_auth_granted.
+        self._awaiting_auth = False
+        self._marker_on_auth = False
+        self._running_status_text = ""
+        self._progress_determinate = False
+        self._last_progress_text = ""
 
         self._signals = _Signals()
+        self._signals.progress.connect(self._on_progress)
+        self._signals.auth_granted.connect(self._on_auth_granted)
         self._signals.append_output.connect(self._on_append_output)
         self._signals.set_status.connect(self._on_set_status)
         self._signals.op_done.connect(self._on_op_done)
@@ -683,8 +804,11 @@ class UpdatesPage(QWidget):
         # como un parpadeo con la cabecera de tabla y los botones "en
         # crudo" cada vez que se entraba a esta pestaña por primera vez.
         # Se evita arrancando ya en la pantalla de búsqueda/carga.
+        self._searching_page.set_mode("loading")
         self._page_stack.setCurrentWidget(self._searching_page)
 
+        op_gate.changed.connect(self._apply_gate)
+        self._apply_gate()
         QTimer.singleShot(0, self._load_cached)
         self._cache_timer = QTimer(self)
         self._cache_timer.setInterval(2000)
@@ -712,89 +836,75 @@ class UpdatesPage(QWidget):
         self._page_stack.addWidget(self._up_to_date_page)  # index 1
         self._page_stack.addWidget(self._searching_page)   # index 2
         outer.addWidget(self._page_stack, stretch=1)
+        self._updating_overlay = UpdatingOverlay(self._page_stack)
 
         root = QVBoxLayout(self._content_widget)
         root.setContentsMargins(24, 20, 24, 20)
         root.setSpacing(16)
 
-        # La barra de búsqueda ocupa el lugar del título.
-        header_row = QHBoxLayout()
-
         # MainWindow aplica la búsqueda; se conserva el texto para filtrar tras recargar.
         self._filter_text = ""
-        header_row.addStretch(1)
 
-        # Botones de la barra de herramientas.
-        #
-        # Cada uno usa un icono del tema de iconos del sistema (Breeze,
-        # Adwaita, hicolor...) a través de themed_icon(), que prueba varios
-        # nombres simbólicos estándar y, solo si el tema activo no trae
-        # ninguno, cae a un QStyle.StandardPixmap nativo o al glifo dibujado
-        # a mano como último recurso (para que nunca falte el icono).
-        # Además cada botón conserva su color de fondo propio para
-        # distinguirse claramente a simple vista.
-        self._btn_reload_list = QPushButton()
-        self._btn_reload_list.setIcon(themed_icon(
-            ["view-refresh-symbolic", "view-refresh"], "reload",
-            standard_pixmap=QStyle.SP_BrowserReload,
-            color=self._btn_reload_list.palette().color(QPalette.ButtonText)))
+        # Cabecera al estilo GNOME Software: título de la sección con el
+        # conteo a la izquierda; a la derecha el menú ⋯ y la acción principal.
+        # Recargar y Limpiar caché siguen existiendo (ocultos, con su estado
+        # y tooltips) y se invocan desde el menú ⋯.
+        self._btn_reload_list = QPushButton(self)
         self._btn_reload_list.setToolTip(tr("applet_check_now"))
-        # La comprobación sincroniza los repos y muestra _searching_page mientras carga.
         self._btn_reload_list.clicked.connect(self._refresh_updates)
+        self._btn_reload_list.hide()
 
-        # El botón "Comprobar actualizaciones" (antes aquí, verde) ya no
-        # vive en esta página: su función la asume el botón de búsqueda
-        # de la cabecera (MainWindow) cuando esta pestaña está activa,
-        # cambiando de icono para dejar de parecer una lupa.
+        self._btn_clean = QPushButton(self)
+        self._btn_clean.setToolTip(tr("btn_clean_cache"))
+        self._btn_clean.clicked.connect(self._clean_cache)
+        self._btn_clean.hide()
 
-        # El botón "Instalar todo" ya no se duplica arriba: la misma
-        # acción vive abajo como "Descargar mejoras" (self._btn_install_all_bottom).
-
-        self._btn_cancel = QPushButton()
-        # Glifo "X" dibujado (symbolic_icon) con el color del texto de botón:
-        # los iconos del tema del sistema no respetan el color pedido.
-        self._btn_cancel.setIcon(symbolic_icon(
-            "cancel", color=self._btn_cancel.palette().color(QPalette.ButtonText)))
-        self._btn_cancel.setToolTip(tr("cancel"))
+        self._btn_cancel = QPushButton(self)
         self._btn_cancel.setEnabled(False)
         self._btn_cancel.setVisible(False)
         self._btn_cancel.clicked.connect(self._cancel_process)
 
-        self._btn_clean = QPushButton()
-        self._btn_clean.setIcon(themed_icon(
-            ["edit-clear-all-symbolic", "user-trash-symbolic", "edit-clear"], "broom",
-            standard_pixmap=QStyle.SP_TrashIcon,
-            color=self._btn_clean.palette().color(QPalette.ButtonText)))
-        self._btn_clean.setToolTip(tr("btn_clean_cache"))
-        self._btn_clean.clicked.connect(self._clean_cache)
-
-        # Reload y Limpiar caché ya no van en la botonera de arriba: se
-        # muestran junto con "Descargar mejoras", abajo, solo con icono
-        # (ver bottom_bar más adelante). Arriba no queda ningún botón de
-        # instalar: esa acción vive solo abajo, para no duplicarla.
-        for btn in (self._btn_reload_list, self._btn_clean):
-            btn.setFixedSize(38, 38)
-            btn.setIconSize(QSize(18, 18))
-            btn.setCursor(Qt.PointingHandCursor)
-
+        header_wrap = QWidget()
+        header_wrap.setFixedWidth(_LIST_WIDTH)
+        header_row = QHBoxLayout(header_wrap)
+        header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(8)
-        root.addLayout(header_row)
+
+        # El texto de estado/conteo (antes oculto) es ahora el título.
+        self._count_badge = QLabel(self)
+        self._count_badge.setFont(scaled_font(self._count_badge.font(), bold=True))
+        self._count_badge.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        header_row.addWidget(self._count_badge, stretch=1)
+
+        self._btn_more = QToolButton()
+        self._btn_more.setIcon(symbolic_icon(
+            "menu", color=self.palette().color(QPalette.ButtonText)))
+        self._btn_more.setIconSize(QSize(18, 18))
+        self._btn_more.setFixedSize(38, 38)
+        self._btn_more.setAutoRaise(True)
+        self._btn_more.setCursor(Qt.PointingHandCursor)
+        self._btn_more.setPopupMode(QToolButton.InstantPopup)
+        self._more_menu = QMenu(self._btn_more)
+        self._more_menu.aboutToShow.connect(self._fill_more_menu)
+        self._btn_more.setMenu(self._more_menu)
+        self._btn_more.setStyleSheet("QToolButton::menu-indicator { image: none; }")
+        header_row.addWidget(self._btn_more)
+
+        self._btn_install_all_bottom = QPushButton(tr("updates_download_improvements"))
+        self._btn_install_all_bottom.setCursor(Qt.PointingHandCursor)
+        self._btn_install_all_bottom.setMinimumHeight(38)
+        self._btn_install_all_bottom.setDefault(True)
+        self._btn_install_all_bottom.setFont(
+            scaled_font(self._btn_install_all_bottom.font(), bold=True))
+        self._btn_install_all_bottom.setEnabled(False)
+        self._btn_install_all_bottom.clicked.connect(self._install_all)
+        header_row.addWidget(self._btn_install_all_bottom)
+        root.addWidget(header_wrap, alignment=Qt.AlignHCenter)
 
         # Banner de alerta (4 colores: gris/verde/amarillo/rojo)
         self._alert_banner = AlertBanner()
         root.addWidget(self._alert_banner)
 
-        # Separador
-        sep = QFrame()
-        sep.setObjectName("separator")
-        sep.setFrameShape(QFrame.HLine)
-        root.addWidget(sep)
-
-        # El widget en sí ya no se muestra (ver comentario arriba), pero se
-        # mantiene vivo -sin añadir al layout- porque otras partes del
-        # código todavía le hacen setText() para llevar el estado interno.
-        self._count_badge = QLabel(self)
-        self._count_badge.setVisible(False)
 
         # Paquetes de sistema/CuerdOS ocultos por la base de paquetes
         # escondidos. Si son pocos (<= _SYSTEM_INLINE_LIMIT) se muestran
@@ -805,55 +915,30 @@ class UpdatesPage(QWidget):
         self._superpackage_card = _SuperpackageCard()
         self._superpackage_card.view_details.connect(self._open_filtered_updates_dialog)
         self._superpackage_card.setVisible(False)
-        root.addWidget(self._superpackage_card)
 
         # Lista de tarjetas de actualización (antes: QTableWidget de 6
         # columnas). Cabecera de columnas propia (sin grilla) + scroll
         # con una UpdateRow por paquete — mucho más cerca del diagrama:
         # icono, nombre, versiones apiladas, tipo, arch.
         pkgs_layout = QVBoxLayout()
-        pkgs_layout.setContentsMargins(0, 8, 0, 0)
+        pkgs_layout.setContentsMargins(0, 0, 0, 0)
         pkgs_layout.setSpacing(0)
-
-        col_hdr = QWidget()
-        col_hdr_lay = QHBoxLayout(col_hdr)
-        col_hdr_lay.setContentsMargins(12, 4, 12, 4)
-        col_hdr_lay.setSpacing(12)
-        col_hdr_lay.addSpacing(32)  # icono
-        pkg_hdr_lbl = QLabel(tr("updates_col_package"))
-        pkg_hdr_lbl.setObjectName("sectionSub")
-        col_hdr_lay.addWidget(pkg_hdr_lbl, stretch=1)
-        ver_hdr_lbl = QLabel(f"{tr('updates_col_current')} / {tr('updates_col_new')}")
-        ver_hdr_lbl.setObjectName("sectionSub")
-        ver_hdr_lbl.setFixedWidth(110)
-        col_hdr_lay.addWidget(ver_hdr_lbl)
-        type_hdr_lbl = QLabel(tr("updates_col_type"))
-        type_hdr_lbl.setObjectName("sectionSub")
-        type_hdr_lbl.setFixedWidth(28)
-        type_hdr_lbl.setAlignment(Qt.AlignCenter)
-        col_hdr_lay.addWidget(type_hdr_lbl)
-        arch_hdr_lbl = QLabel(tr("updates_col_arch"))
-        arch_hdr_lbl.setObjectName("sectionSub")
-        arch_hdr_lbl.setFixedWidth(64)
-        arch_hdr_lbl.setAlignment(Qt.AlignRight)
-        col_hdr_lay.addWidget(arch_hdr_lbl)
-        col_hdr.setFixedWidth(760)
-        pkgs_layout.addWidget(col_hdr, alignment=Qt.AlignHCenter)
 
         self._rows: list[UpdateRow] = []
         self._rows_scroll = QScrollArea()
         self._rows_scroll.setWidgetResizable(True)
         self._rows_scroll.setFrameShape(QFrame.NoFrame)
 
-        self._rows_widget = QWidget()
+        self._rows_widget = _ListCard()
         self._rows_layout = QVBoxLayout(self._rows_widget)
-        self._rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._rows_layout.setContentsMargins(0, 0, 0, 16)
         # Sin espacio entre filas: los paquetes deben verse como una sola
         # lista continua centrada, no como tarjetas independientes con
         # huecos entre cada una.
         self._rows_layout.setSpacing(0)
         self._rows_layout.setAlignment(Qt.AlignHCenter)
         self._rows_layout.addStretch()
+        self._rows_layout.insertWidget(0, self._superpackage_card)
         self._rows_scroll.setWidget(self._rows_widget)
 
         # Pantalla de carga: mientras se insertan filas en tandas (ver
@@ -867,24 +952,6 @@ class UpdatesPage(QWidget):
         self._pkgs_stack.addWidget(self._table_loading)   # index 1
         pkgs_layout.addWidget(self._pkgs_stack)
         root.addLayout(pkgs_layout, stretch=1)
-
-        # Acción principal, siempre visible y con texto debajo de la lista.
-        bottom_bar = QHBoxLayout()
-        bottom_bar.addStretch(1)
-        self._btn_reload_list.setFixedSize(38, 38)
-        bottom_bar.addWidget(self._btn_reload_list)
-        self._btn_clean.setFixedSize(38, 38)
-        bottom_bar.addWidget(self._btn_clean)
-        self._btn_install_all_bottom = QPushButton(tr("updates_download_improvements"))
-        self._btn_install_all_bottom.setCursor(Qt.PointingHandCursor)
-        self._btn_install_all_bottom.setMinimumHeight(38)
-        self._btn_install_all_bottom.setDefault(True)
-        self._btn_install_all_bottom.setFont(
-            scaled_font(self._btn_install_all_bottom.font(), bold=True))
-        self._btn_install_all_bottom.setEnabled(False)
-        self._btn_install_all_bottom.clicked.connect(self._install_all)
-        bottom_bar.addWidget(self._btn_install_all_bottom)
-        root.addLayout(bottom_bar)
 
         # Ventana de salida; su contenido se actualiza incluso cuando está oculta.
         self._output_window = None
@@ -929,7 +996,7 @@ class UpdatesPage(QWidget):
 
         self._output = QTextEdit()
         self._output.setReadOnly(True)
-        self._output.setFont(mono_font(self._output.font()))
+        mark_terminal(self._output)
         self._output.setObjectName("processOutput")
         self._output.setFrameShape(QFrame.NoFrame)
         self._output.setPlaceholderText(tr("updates_output_placeholder"))
@@ -945,6 +1012,21 @@ class UpdatesPage(QWidget):
         self._status_bar = self._build_status_bar()
         self._status_bar.setVisible(False)
         outer.addWidget(self._status_bar)
+
+    def _fill_more_menu(self) -> None:
+        """Rellena el menú ⋯ con Comprobar y Limpiar caché, reflejando el
+        estado (bloqueado por tareas) y los tooltips de los botones ocultos."""
+        menu = self._more_menu
+        menu.clear()
+        for btn, icon_names, text_key in (
+            (self._btn_reload_list, ["view-refresh-symbolic", "view-refresh"], "applet_check_now"),
+            (self._btn_clean, ["edit-clear-all-symbolic", "user-trash-symbolic", "edit-clear"], "btn_clean_cache"),
+        ):
+            act = menu.addAction(QIcon.fromTheme(icon_names[0]) if QIcon.hasThemeIcon(icon_names[0])
+                                 else QIcon(), tr(text_key))
+            act.setEnabled(btn.isEnabled())
+            act.setToolTip(btn.toolTip())
+            act.triggered.connect(btn.click)
 
     def _build_status_bar(self) -> QFrame:
         """Barra inferior fija: qué se está haciendo + Cancelar + Ver
@@ -1023,50 +1105,86 @@ class UpdatesPage(QWidget):
 
     # Status banner (alerta de 4 colores dentro de la sección)
 
+    _EXTERNAL_SYNC_MAX_SECONDS = 90.0
+
     def set_external_sync(self, active: bool) -> None:
         """MainWindow avisa cuando corre su sincronización automática."""
         self._external_sync = bool(active)
+        self._external_sync_since = time.monotonic() if active else 0.0
         self._on_activity_tick()
+
+    def _process_reason(self) -> str:
+        """Motivo por el que se considera que hay un proceso en curso ('' = ninguno)."""
+        if self._busy:
+            return "busy"
+        if self._external_sync:
+            # Salvaguarda: una sincronización externa no puede mantener la
+            # pantalla de proceso para siempre si nunca avisó de su fin.
+            since = getattr(self, "_external_sync_since", 0.0)
+            if since and time.monotonic() - since > self._EXTERNAL_SYNC_MAX_SECONDS:
+                print("[Updates] external_sync expirado; se ignora", flush=True)
+                self._external_sync = False
+            else:
+                return "external_sync"
+        try:
+            if is_system_update_active():
+                return "update_flag"
+            if is_update_check_busy():
+                return "check_lock"
+        except Exception:
+            pass
+        return ""
+
+    def _is_check_only(self) -> bool:
+        """True si lo único en curso es una comprobación (propia, del
+        applet o la sincronización automática), no una actualización."""
+        return self._process_reason() != "update_flag"
 
     def _process_active(self) -> bool:
         """True mientras algo está buscando/actualizando (esta página, el
         applet u otra sincronización). En ese tiempo "no hay resultados"
         NO significa "sistema al día": todavía no se sabe."""
-        if self._busy or self._external_sync:
-            return True
-        try:
-            return bool(is_system_update_active())
-        except Exception:
-            return False
+        reason = self._process_reason()
+        if reason != getattr(self, "_last_reason", None):
+            self._last_reason = reason
+            print(f"[Updates] proceso activo: {reason or 'ninguno'}", flush=True)
+        return bool(reason)
 
     def _on_activity_tick(self) -> None:
+        self._sync_updating_overlay()
         active = self._process_active()
         if active == self._was_active:
             return
         self._was_active = active
         if active:
-            if not self._available and not self._busy:
-                self._searching_page.set_process_mode(True)
+            if not self._busy:
+                self._searching_page.set_process_mode(not self._is_check_only())
                 self._page_stack.setCurrentWidget(self._searching_page)
         else:
             # Terminó: fuerza releer la caché para salir de la pantalla de
             # proceso con el resultado real.
-            self._searching_page.set_process_mode(False)
+            self._searching_page.set_mode("search")
             self._last_sig = None
             self._last_count = -1
             QTimer.singleShot(0, self._reload_from_cache)
         self._update_buttons()
-        self.refresh_status_banner()
+        self._apply_gate()
 
     def refresh_status_banner(self):
-        if not app_settings.get_bool("show_update_status"):
-            self._alert_banner.setVisible(False)
-            return
+        # El aviso de estado ("Actualizaciones críticas", etc.) ya no se
+        # muestra en esta página para ahorrar espacio; el punto de color de
+        # la barra de navegación sigue indicando el estado.
+        self._alert_banner.setVisible(False)
+        return
         self._alert_banner.setVisible(True)
         if self._process_active():
+            key = "updates_searching" if self._is_check_only() else "updates_process_running"
+            self._alert_banner.set_alert("gray", tr(key), tr(f"{key}_subtitle"))
+            return
+        if self._blocked_by_tasks():
             self._alert_banner.set_alert(
-                "gray", tr("updates_process_running"),
-                tr("updates_process_running_subtitle"))
+                "gray", tr("updates_blocked_by_tasks_title"),
+                tr("updates_blocked_by_tasks"))
             return
         try:
             status = update_status.compute()
@@ -1278,12 +1396,14 @@ class UpdatesPage(QWidget):
         # Sin ninguna actualización pendiente (ni normales ni de sistema):
         # pantalla "al día" a pantalla completa en vez de la lista vacía.
         if not updates:
-            self._superpackage_card.setVisible(False)
+            self._set_super_visible(False)
             self._update_filtered_banner([])
             if self._process_active():
                 # Hay un proceso en curso: lista vacía = aún sin resultado,
                 # no "sistema al día".
-                self._searching_page.set_process_mode(not self._busy)
+                self._was_active = True
+                self._searching_page.set_process_mode(
+                    not self._busy and not self._is_check_only())
                 self._page_stack.setCurrentWidget(self._searching_page)
                 self._filter_table(self._filter_text)
                 self._update_buttons()
@@ -1292,7 +1412,12 @@ class UpdatesPage(QWidget):
             self._filter_table(self._filter_text)
             self._update_buttons()
             return
-        self._page_stack.setCurrentWidget(self._content_widget)
+        if self._process_active() and not self._busy:
+            self._was_active = True
+            self._searching_page.set_process_mode(not self._is_check_only())
+            self._page_stack.setCurrentWidget(self._searching_page)
+        else:
+            self._page_stack.setCurrentWidget(self._content_widget)
 
         # Todas las actualizaciones se instalarán juntas. La blacklist solo
         # controla la presentación: los paquetes del sistema/CuerdOS se
@@ -1308,10 +1433,10 @@ class UpdatesPage(QWidget):
         # lista principal (el detalle sigue disponible con "Ver detalles").
         if len(system) > _SYSTEM_INLINE_LIMIT:
             visible = normal
-            self._superpackage_card.setVisible(True)
+            self._set_super_visible(True)
         else:
             visible = normal + system
-            self._superpackage_card.setVisible(False)
+            self._set_super_visible(False)
 
         ordered = visible
         lock_others = False
@@ -1334,10 +1459,11 @@ class UpdatesPage(QWidget):
 
     def _insert_update_row(self, upd: dict, lock_others: bool) -> None:
         row = UpdateRow(upd, False, False)
-        row.setFixedWidth(760)
+        row.setFixedWidth(_LIST_WIDTH)
         row.toggled.connect(self._on_row_toggled)
         self._rows_layout.insertWidget(self._rows_layout.count() - 1, row)
         self._rows.append(row)
+        self._refresh_dividers()
 
     def _process_row_queue(self, batch_size: int = 25):
         """Inserta hasta 'batch_size' filas por tick del timer, cediendo el
@@ -1368,6 +1494,23 @@ class UpdatesPage(QWidget):
         for row in self._rows:
             hidden = bool(needle) and needle not in row.upd.get("name", "").lower()
             row.setVisible(not hidden)
+        self._refresh_dividers()
+
+    def _refresh_dividers(self) -> None:
+        """La última fila visible no lleva línea: el borde de la tarjeta la cierra."""
+        items = [r for r in self._rows if not r.isHidden()]
+        if not self._superpackage_card.isHidden():
+            items.insert(0, self._superpackage_card)
+        last = items[-1] if items else None
+        for r in [self._superpackage_card, *self._rows]:
+            want = r is not last
+            if r._divider != want:
+                r._divider = want
+                r.update()
+
+    def _set_super_visible(self, show: bool) -> None:
+        self._superpackage_card.setVisible(show)
+        self._refresh_dividers()
 
     def _on_row_toggled(self):
         self._update_buttons()
@@ -1376,11 +1519,12 @@ class UpdatesPage(QWidget):
 
     def _update_buttons(self):
         count = len(self._available)
-        self._btn_install_all_bottom.setEnabled(count > 0)
+        self._btn_install_all_bottom.setEnabled(
+            count > 0 and not self._busy and not op_gate.tasks_active)
         if count == 0:
             self._count_badge.setText(
-                tr("updates_process_running") if self._process_active()
-                else tr("updates_up_to_date"))
+                tr("updates_searching" if self._is_check_only() else "updates_process_running")
+                if self._process_active() else tr("updates_up_to_date"))
         else:
             self._count_badge.setText(tr("updates_count_available").format(n=count))
         self.count_changed.emit(count)
@@ -1427,16 +1571,49 @@ class UpdatesPage(QWidget):
     @Slot()
     def _start_pulse(self):
         self._progress.setVisible(True)
-        if not self._pulse_timer.isActive():
+        if not self._progress_determinate and not self._pulse_timer.isActive():
             self._pulse_timer.start()
         self._set_terminal_running(True)
 
     @Slot()
     def _stop_pulse(self):
         self._pulse_timer.stop()
+        self._progress_determinate = False
         self._progress.setVisible(False)
         self._progress.setValue(0)
         self._set_terminal_running(False)
+
+    @Slot(str, int)
+    def _on_progress(self, text: str, percent: int):
+        """Paso real en curso (p. ej. «Actualizando paquete 12/45: foo»).
+
+        Con total conocido la barra deja de rebotar y pasa a mostrar el avance
+        real; sin él se queda indeterminada y solo cambia el texto."""
+        if self._awaiting_auth:
+            return
+        if text and text != self._last_progress_text:
+            self._last_progress_text = text
+            self._status_text_lbl.setText(text)
+            self._updating_overlay.set_detail(text)
+        if percent >= 0:
+            self._progress_determinate = True
+            self._pulse_timer.stop()
+            self._progress.setVisible(True)
+            self._progress.setValue(max(0, min(100, percent)))
+
+    @Slot()
+    def _on_auth_granted(self):
+        """polkit aprobó: recién ahora empieza la «actualización» visible
+        (marca de actividad, avioneta y estado «Instalando…»)."""
+        if not self._awaiting_auth:
+            return
+        self._awaiting_auth = False
+        if self._marker_on_auth and not self._begin_update_marker():
+            # Otro proceso empezó una actualización mientras se autenticaba.
+            self._proc_mgr.cancel()
+            self._signals.set_status.emit(tr("applet_updating_body"))
+            return
+        self._signals.set_status.emit(self._running_status_text)
 
     def _set_terminal_running(self, running: bool):
         if running:
@@ -1461,23 +1638,58 @@ class UpdatesPage(QWidget):
     # Actions
 
     def _set_busy(self, busy: bool):
-        # Durante un proceso (sincronizar, instalar, limpiar caché) se
-        # ocultan por completo los botones de acción para que no se puedan
-        # pulsar mientras corre algo — solo el de cancelar (rojo) queda
-        # visible, ya que es la única acción válida en ese momento.
         self._busy = busy
-        for btn in (self._btn_reload_list, self._btn_clean):
-            btn.setEnabled(not busy)
-        self._btn_install_all_bottom.setEnabled(not busy and len(self._available) > 0)
+        op_gate.set_updates_active(busy)
+        self._apply_gate()
         self._status_bar.setVisible(busy)
         if not busy:
-            QTimer.singleShot(1000, lambda: self._status_bar.setVisible(False))
+            QTimer.singleShot(1000, self._hide_status_bar_if_idle)
             if self._reload_pending:
                 self._reload_pending = False
                 self._last_sig = None
                 QTimer.singleShot(0, self._reload_from_cache)
 
+    def _hide_status_bar_if_idle(self) -> None:
+        if not self._busy and not is_system_update_active():
+            self._status_bar.setVisible(False)
+
+    def _sync_updating_overlay(self) -> None:
+        """Mientras el sistema se actualiza, cubre solo la lista de
+        paquetes con la pantalla de la avioneta y mantiene visible la barra
+        inferior de estado; el resto de controles no se toca."""
+        try:
+            active = is_system_update_active()
+        except Exception:
+            active = False
+        self._updating_overlay.set_active(active)
+        if active:
+            self._status_bar.setVisible(True)
+            if not self._busy:
+                self._status_text_lbl.setText(tr("system_updating_title"))
+
+    def _blocked_by_tasks(self) -> bool:
+        return op_gate.tasks_active and not self._busy
+
+    @Slot()
+    def _apply_gate(self):
+        """Bloquea buscar, limpiar y actualizar mientras corre algo."""
+        self._sync_updating_overlay()
+        locked = self._busy or op_gate.tasks_active or bool(self._process_reason())
+        for btn in (self._btn_reload_list, self._btn_clean):
+            btn.setEnabled(not locked)
+        self._btn_install_all_bottom.setEnabled(
+            not locked and len(self._available) > 0)
+        tip = tr("updates_blocked_by_tasks") if self._blocked_by_tasks() else ""
+        self._btn_reload_list.setToolTip(tip or tr("applet_check_now"))
+        self._btn_clean.setToolTip(tip or tr("btn_clean_cache"))
+        self._btn_install_all_bottom.setToolTip(tip)
+        self.refresh_status_banner()
+
     def _refresh_updates(self):
+        # Sin doble comprobación: si ya hay una en curso (esta página, la
+        # sincronización automática, el applet u otra instancia) se ignora.
+        if self._busy or op_gate.tasks_active or self._process_reason():
+            return
         if not _BACKENDS_OK:
             self._show_error_with_output(tr("updates_backends_unavailable"))
             return
@@ -1500,6 +1712,7 @@ class UpdatesPage(QWidget):
         # por "al día" en cuanto llega el resultado (ver _display /
         # _on_op_done). La barra de estado inferior (Cancelar / Ver
         # salida) sigue visible encima, ya que vive fuera de _page_stack.
+        self._searching_page.set_process_mode(False)
         self._page_stack.setCurrentWidget(self._searching_page)
 
         def _thread():
@@ -1538,6 +1751,8 @@ class UpdatesPage(QWidget):
         threading.Thread(target=_thread, daemon=True).start()
 
     def _install_all(self):
+        if self._busy or op_gate.tasks_active:
+            return
         if not self._available:
             QMessageBox.warning(self, "Yelena Software", tr("updates_none_available"))
             return
@@ -1585,15 +1800,23 @@ class UpdatesPage(QWidget):
         cmds = []
         for name in names:
             cmd = appimage_backend.update_command(name)
-            if cmd:
+            if not cmd:
+                continue
+            if am_self.is_command(cmd):
+                cmds.insert(0, cmd)   # AM primero: sus módulos los usan las demás apps
+            else:
                 cmds.append(cmd)
         return cmds
 
     @staticmethod
     def _is_aimg_cmd(cmd: list) -> bool:
-        return len(cmd) > 2 and cmd[1] == "aimg" and os.path.basename(cmd[0]) == "fpm"
+        if len(cmd) > 2 and cmd[1] == "aimg" and os.path.basename(cmd[0]) == "fpm":
+            return True
+        return am_self.is_command(cmd)
 
     def _install_selected(self):
+        if self._busy or op_gate.tasks_active:
+            return
         selected = []
         for row in self._rows:
             if row.is_checked():
@@ -1643,6 +1866,8 @@ class UpdatesPage(QWidget):
         self._run_commands(cmds, "OP_INSTALL_SEL", packages=selected)
 
     def _clean_cache(self):
+        if self._busy or op_gate.tasks_active:
+            return
         health_issue = _xbps_err.check_xbps_health()
         if health_issue is not None:
             self._show_error_with_output(health_issue.message)
@@ -1689,6 +1914,15 @@ class UpdatesPage(QWidget):
 
     # Command runner
 
+    def _begin_update_marker(self) -> bool:
+        """Crea la marca de «sistema actualizándose» y arranca la pantalla de
+        la avioneta. False si otro proceso ya era dueño de la marca."""
+        if self._update_activity_pid is not None:
+            return True
+        self._update_activity_pid = begin_system_update()
+        self._sync_updating_overlay()
+        return not (self._update_activity_pid is None and is_system_update_active())
+
     def _run_commands(self, commands: list, operation: str,
                        packages: Optional[list] = None):
         """
@@ -1715,33 +1949,64 @@ class UpdatesPage(QWidget):
         # un `sh -c`: así no existe una vía para ejecutar shell arbitrario.
         grouped_root: list = []
         if root_cmds:
-            grouped_root = [_build_root_cmd(cmd) for cmd in root_cmds]
+            try:
+                grouped_root = [_build_root_cmd(cmd) for cmd in root_cmds]
+            except Exception as exc:
+                self._signals.op_done.emit(False, operation, str(exc))
+                return
 
         # Secuencia final: primero el grupo root (una sola auth), luego flatpak
         all_cmds = grouped_root + flatpak_cmds + aimg_cmds
 
-        if operation in ("OP_INSTALL_ALL", "OP_INSTALL_SEL") and all_cmds:
-            if is_system_update_active():
-                self._signals.set_status.emit(tr("applet_updating_body"))
-                QMessageBox.information(
-                    self,
-                    tr("applet_updating_title"),
-                    tr("applet_updating_body"),
-                )
-                self._set_busy(False)
-                self._update_buttons()
-                return
-            self._update_activity_pid = begin_system_update()
-            if self._update_activity_pid is None and is_system_update_active():
-                self._signals.set_status.emit(tr("applet_updating_body"))
-                QMessageBox.information(
-                    self,
-                    tr("applet_updating_title"),
-                    tr("applet_updating_body"),
-                )
-                self._set_busy(False)
-                self._update_buttons()
-                return
+        is_install = operation in ("OP_INSTALL_ALL", "OP_INSTALL_SEL") and bool(all_cmds)
+
+        def _abort_already_updating():
+            self._signals.set_status.emit(tr("applet_updating_body"))
+            QMessageBox.information(
+                self,
+                tr("applet_updating_title"),
+                tr("applet_updating_body"),
+            )
+            self._set_busy(False)
+            self._update_buttons()
+
+        if is_install and is_system_update_active():
+            _abort_already_updating()
+            return
+
+        # La marca de «sistema actualizándose» (que enciende la avioneta y el
+        # estado «Instalando…», y que ve también el applet) NO se crea todavía
+        # si hay que autenticar: se crea cuando polkit aprueba (ver
+        # _on_auth_granted). Si el usuario cancela el diálogo nunca llegó a
+        # parecer que se estaba trabajando.
+        self._running_status_text = self._status_text_lbl.text()
+        self._last_progress_text = ""
+        self._marker_on_auth = is_install
+        self._awaiting_auth = bool(grouped_root)
+        if self._awaiting_auth:
+            self._signals.set_status.emit(tr("updates_waiting_auth"))
+        elif is_install and not self._begin_update_marker():
+            _abort_already_updating()
+            return
+
+        n_xbps = sum(
+            1 for p in (packages or [])
+            if (p.get("type") or p.get("manager")) == "xbps"
+        )
+        auth_state = {"granted": not grouped_root}
+
+        def _grant():
+            if not auth_state["granted"]:
+                auth_state["granted"] = True
+            self._signals.auth_granted.emit()
+
+        def _watch_auth(proc):
+            """Avisa a la GUI en cuanto pkexec deja de esperar la contraseña."""
+            while proc.poll() is None and not auth_state["granted"]:
+                if _pkexec_exec_started(proc.pid):
+                    _grant()
+                    return
+                time.sleep(0.15)
 
         def _mark_failed(message: str):
             if _updates_db is None or not packages:
@@ -1763,17 +2028,34 @@ class UpdatesPage(QWidget):
             for mgr, names in by_mgr.items():
                 _updates_db.set_status_bulk(names, mgr, "done")
 
+        def _mark_pending():
+            """Cancelado: los paquetes no se tocaron, vuelven a «pendiente»
+            (si no, quedarían como «installing» y parecerían una tanda
+            interrumpida al reabrir la aplicación)."""
+            if _updates_db is None or not packages:
+                return
+            by_mgr: dict[str, list[str]] = {}
+            for p in packages:
+                mgr = p.get("type") or p.get("manager") or "unknown"
+                by_mgr.setdefault(mgr, []).append(p.get("name", ""))
+            for mgr, names in by_mgr.items():
+                _updates_db.set_status_bulk(names, mgr, "pending")
+
         def _thread():
             last_lines: list[str] = []
             try:
                 if grouped_root:
-                    from backend.agent_yelena import ensure_policy
-                    ensure_policy()
+                    from backend.agent_yelena import AuthCancelled, ensure_policy
+                    try:
+                        ensure_policy()
+                    except AuthCancelled:
+                        raise _AuthCancelled()
                 for cmd in all_cmds:
                     if self._proc_mgr.cancelled:
                         break
                     self._signals.pulse_start.emit()
                     self._signals.append_output.emit("$ " + _shlex.join(cmd))
+                    tracker = UpdateProgress(n_xbps) if _is_xbps_install_cmd(cmd) else None
                     env_ctx = (appimage_backend.process_environment()
                                if self._is_aimg_cmd(cmd) else contextlib.nullcontext(None))
                     with env_ctx as cmd_env:
@@ -1783,6 +2065,12 @@ class UpdatesPage(QWidget):
                       )
                       with self._proc_mgr.lock:
                         self._proc_mgr.current_process = proc
+                      if not auth_state["granted"]:
+                          if _is_pkexec_cmd(cmd):
+                              threading.Thread(target=_watch_auth, args=(proc,),
+                                               daemon=True).start()
+                          else:
+                              _grant()
                       for line in iter(proc.stdout.readline, ""):
                         if self._proc_mgr.cancelled:
                             try:
@@ -1796,10 +2084,26 @@ class UpdatesPage(QWidget):
                         if clean:
                             last_lines.append(clean)
                             del last_lines[:-20]   # nos basta con el tramo final para clasificar el error
+                            if tracker is not None:
+                                info = tracker.feed(clean)
+                                if info is not None:
+                                    self._signals.progress.emit(
+                                        _progress_text(info),
+                                        int(info.fraction * 100) if info.total else -1,
+                                    )
                       proc.wait()
                     self._signals.pulse_stop.emit()
                     if self._proc_mgr.cancelled:
                         break
+                    if (_is_pkexec_cmd(cmd) and not auth_state["granted"]
+                            and proc.returncode in _PKEXEC_AUTH_EXIT_CODES):
+                        raise _AuthCancelled()
+                    if not auth_state["granted"]:
+                        _grant()   # terminó antes de que el vigilante lo notara
+                    if proc.returncode != 0 and am_self.is_command(cmd) and am_self.is_up_to_date():
+                        # appman -s se sobrescribe a sí mismo mientras corre y
+                        # puede salir con error aunque la versión ya se aplicó.
+                        continue
                     if proc.returncode != 0:
                         xbps_err = _xbps_err.classify_error(
                             "\n".join(last_lines), proc.returncode
@@ -1808,12 +2112,17 @@ class UpdatesPage(QWidget):
                         raise RuntimeError(xbps_err.message)
 
                 if self._proc_mgr.cancelled:
+                    _mark_pending()
                     self._signals.op_done.emit(False, operation, "CANCELLED")
                     return
 
                 _mark_done()
                 self._signals.op_done.emit(True, operation, "")
 
+            except _AuthCancelled:
+                self._signals.pulse_stop.emit()
+                _mark_pending()
+                self._signals.op_done.emit(False, operation, "AUTH_CANCELLED")
             except Exception as exc:
                 self._signals.pulse_stop.emit()
                 self._signals.op_done.emit(False, operation, str(exc))
@@ -1840,11 +2149,23 @@ class UpdatesPage(QWidget):
 
     def _on_op_done(self, success: bool, operation: str, error_msg: str):
         if self._update_activity_pid is not None:
-            end_system_update(self._update_activity_pid)
+            # Se registra cómo terminó: el applet solo vuelve a comprobar
+            # tras un éxito, nunca tras un error o una cancelación.
+            end_system_update(self._update_activity_pid, success=success)
             self._update_activity_pid = None
+        self._awaiting_auth = False
+        self._marker_on_auth = False
+        self._last_progress_text = ""
+        self._updating_overlay.set_detail("")
         self._stop_pulse()
         self._set_busy(False)
         self._proc_mgr.cancelled = False
+        # Una búsqueda vacía se muestra como «buscando» mientras _busy es
+        # True. Al terminar, recalcular ahora mismo: si no había resultados
+        # ya no debe depender de un cambio de actividad detectado por timer.
+        if operation == "OP_REFRESH" and success and not self._available:
+            self._display([])
+        self._on_activity_tick()
 
         # Si la búsqueda terminó en error/cancelación, _display() nunca
         # llegó a ejecutarse (update_list no se emitió), así que la
@@ -1897,7 +2218,11 @@ class UpdatesPage(QWidget):
                     icon="edit-clear",
                 )
         else:
-            if error_msg and error_msg != "CANCELLED":
+            if error_msg == "AUTH_CANCELLED":
+                # El usuario cerró el diálogo de contraseña: no es un error
+                # (sin aviso rojo, sin notificación, sin reintento automático).
+                self._signals.set_status.emit(tr("updates_auth_cancelled"))
+            elif error_msg and error_msg != "CANCELLED":
                 op_label = {
                     "OP_INSTALL_ALL": tr("updates_op_install_all"),
                     "OP_INSTALL_SEL": tr("updates_op_install_sel"),

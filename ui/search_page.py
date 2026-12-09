@@ -10,21 +10,27 @@ from typing import List, Dict
 from PySide6.QtCore import Qt, Signal, QThread, Slot, QTimer, QEvent, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QScrollArea, QFrame, QSizePolicy, QPushButton,
-    QComboBox, QMessageBox, QToolButton,
+    QFrame, QSizePolicy, QPushButton,
+    QComboBox, QMessageBox, QToolButton, QProgressBar,
 )
 
-from backend.models import Package, PackageSource
+from backend.models import Package, PackageSource, PackageStatus, TaskType
 from backend.dedupe import dedupe_xbps, xbps_keys
 from backend.system_detect import show_xbps, show_flatpak, show_appimage
 from core.i18n import tr
 from .icon_widget import AppIconWidget
 from .chibi_widget import ChibiPlaceholder
+from .radar_widget import RadarView
 from PySide6.QtGui import QPalette
 from .theme import Surface
+from .task_status import (
+    ElideLabel, PACKAGE_TASK_TYPES, apply_progress, make_progress_bar,
+    package_key, technical_name,
+    status_line as task_status_line, verb as task_verb,
+)
 from .native_widgets import (
     BadgeLabel, CardFrame, MultilineElideLabel, CompactInstallButton,
-    SlidingLoadingBar, symbolic_icon, highlight_html,
+    SlidingLoadingBar, SmoothScrollArea, symbolic_icon, highlight_html,
 )
 
 # El backend puede devolver muchos paquetes, pero no tiene sentido crear miles
@@ -368,8 +374,9 @@ _PAD_V = 10
 
 class _ResultCardBase(CardFrame):
     """Lógica común de las tarjetas de resultado (lista y cuadrícula):
-    nombre con coincidencias resaltadas, chip de fuente y botón de acción
-    directa (Instalar / Ver) sin tener que abrir el detalle."""
+    icono, fuente, título, nombre técnico y botón de instalar. Mientras el
+    paquete tiene una tarea en marcha, el nombre se sustituye por el proceso
+    («Instalando… · …») y aparece su barra de progreso."""
     clicked = Signal(object)
     install_requested = Signal(object)   # emite la propia tarjeta
 
@@ -377,9 +384,24 @@ class _ResultCardBase(CardFrame):
         lbl = QLabel()
         lbl.setObjectName("cardAppName")
         lbl.setTextFormat(Qt.RichText)
+        font = lbl.font()
+        font.setPointSize(12)
+        font.setBold(True)
+        lbl.setFont(font)
         accent = self.palette().color(QPalette.Highlight).name()
         lbl.setText(highlight_html(pkg.name, query, accent))
         return lbl
+
+    def _sub_widgets(self, pkg: Package) -> tuple[ElideLabel, QProgressBar]:
+        """Línea de descripción/ID (que pasa a ser la del proceso) + barra."""
+        # Descripción corta en una línea; sin descripción, el ID del paquete.
+        summary = " ".join((pkg.summary or "").split())
+        self._tech_name = summary or technical_name(pkg)
+        self._sub_lbl = ElideLabel(self._tech_name, muted=True)
+        self._sub_lbl.setObjectName("cardAppDesc")
+        self._bar = make_progress_bar()
+        self._bar.setVisible(False)
+        return self._sub_lbl, self._bar
 
     def _source_chip(self, pkg: Package) -> QWidget:
         chip = Surface(radius=7.0, tint=0.1, border=0.0)
@@ -389,6 +411,7 @@ class _ResultCardBase(CardFrame):
         lbl.setObjectName("cardSource")
         lbl.setToolTip(pkg.source_label)
         lay.addWidget(lbl)
+        chip.setFixedHeight(chip.sizeHint().height())
         return chip
 
     def _action_button(self) -> CompactInstallButton:
@@ -405,9 +428,18 @@ class _ResultCardBase(CardFrame):
         else:
             btn.set_primary(tr("install"))
 
-    def set_installing(self) -> None:
+    def set_task(self, task) -> None:
+        """Refleja la tarea activa del paquete (None = sin tarea)."""
+        if task is None:
+            self._bar.setVisible(False)
+            self._sub_lbl.setText(self._tech_name)
+            self.refresh_action()
+            return
         self._action_btn.setEnabled(False)
-        self._action_btn.setText(tr("installing"))
+        self._action_btn.set_primary(task_verb(task))
+        self._sub_lbl.setText(task_status_line(task))
+        apply_progress(self._bar, task)
+        self._bar.setVisible(True)
 
     def _on_action(self) -> None:
         if self.pkg.is_installed:
@@ -437,7 +469,7 @@ class _ResultCardBase(CardFrame):
 
 
 class SearchResultCard(_ResultCardBase):
-    """Fila horizontal (vista de lista)."""
+    """Fila horizontal (vista de lista): icono · título + fuente / nombre · botón."""
 
     def __init__(self, pkg: Package, query: str = "", parent=None):
         super().__init__(parent)
@@ -450,52 +482,28 @@ class SearchResultCard(_ResultCardBase):
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
         layout.addWidget(AppIconWidget(
             pkg.name, icon_name=pkg.icon_name, icon_url=pkg.icon_url,
-            size=40, radius=10, fallback_icon_name=_pkg_fallback_icon(pkg),
-        ))
+            size=48, radius=12, fallback_icon_name=_pkg_fallback_icon(pkg),
+        ), alignment=Qt.AlignVCenter)
 
         info = QVBoxLayout()
-        info.setSpacing(2)
+        info.setSpacing(3)
+        info.addStretch()
 
         name_row = QHBoxLayout()
-        name_row.setSpacing(6)
-        name_row.addWidget(self._name_label(pkg, query))
-        name_row.addWidget(self._source_chip(pkg))
-        if pkg.is_32bit:
-            name_row.addWidget(BadgeLabel(
-                tr("badge_32bit"), "architecture",
-                tooltip=tr("warning_32bit"), show_icon=False,
-            ))
+        name_row.setSpacing(8)
+        name_row.addWidget(self._name_label(pkg, query), 0, Qt.AlignVCenter)
+        name_row.addWidget(self._source_chip(pkg), 0, Qt.AlignVCenter)
         name_row.addStretch()
         info.addLayout(name_row)
 
-        desc_lbl = MultilineElideLabel(pkg.summary, max_lines=1)
-        desc_lbl.setObjectName("cardAppDesc")
-        desc_lbl.set_highlight(query)
-        info.addWidget(desc_lbl)
-
-        meta_row = QHBoxLayout()
-        meta_row.setSpacing(12)
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        if pkg.version:
-            ver_lbl = QLabel(f"v{pkg.version}")
-            ver_lbl.setObjectName("cardMetaVersion")
-            meta_row.addWidget(ver_lbl)
-        size_str = _fmt_size(pkg.size_bytes)
-        if size_str:
-            from .native_widgets import symbolic_icon
-            arrow_lbl = QLabel()
-            arrow_lbl.setPixmap(symbolic_icon("arrow_down", size=12).pixmap(12, 12))
-            meta_row.addWidget(arrow_lbl)
-            meta_row.setSpacing(4)
-            size_lbl = QLabel(size_str)
-            size_lbl.setObjectName("cardMetaSize")
-            meta_row.addWidget(size_lbl)
-        meta_row.addStretch()
-        info.addLayout(meta_row)
+        sub, bar = self._sub_widgets(pkg)
+        info.addWidget(sub)
+        info.addWidget(bar)
+        info.addStretch()
         layout.addLayout(info, stretch=1)
 
         # Acción directa, alineada a la derecha de la fila.
@@ -521,7 +529,7 @@ class SearchResultTile(_ResultCardBase):
         top = QHBoxLayout()
         top.addWidget(AppIconWidget(
             pkg.name, icon_name=pkg.icon_name, icon_url=pkg.icon_url,
-            size=56, radius=14, fallback_icon_name=_pkg_fallback_icon(pkg),
+            size=64, radius=16, fallback_icon_name=_pkg_fallback_icon(pkg),
         ))
         top.addStretch()
         top.addWidget(self._source_chip(pkg), 0, Qt.AlignTop)
@@ -531,17 +539,12 @@ class SearchResultTile(_ResultCardBase):
         name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout.addWidget(name)
 
-        desc_lbl = MultilineElideLabel(pkg.summary, max_lines=2)
-        desc_lbl.setObjectName("cardAppDesc")
-        desc_lbl.set_highlight(query)
-        layout.addWidget(desc_lbl)
+        sub, bar = self._sub_widgets(pkg)
+        layout.addWidget(sub)
         layout.addStretch()
+        layout.addWidget(bar)
 
         bottom = QHBoxLayout()
-        if pkg.version:
-            ver_lbl = QLabel(f"v{pkg.version}")
-            ver_lbl.setObjectName("cardMetaVersion")
-            bottom.addWidget(ver_lbl)
         bottom.addStretch()
         bottom.addWidget(self._action_button())
         layout.addLayout(bottom)
@@ -578,7 +581,12 @@ class SearchPage(QWidget):
     def __init__(self, task_manager=None, parent=None):
         super().__init__(parent)
         self._tm = task_manager
-        self._installing: dict[str, str] = {}   # clave de paquete -> task id
+        # clave de paquete -> tarea viva (instalar/eliminar/actualizar). Se
+        # alimenta de la cola, así que también refleja lo lanzado desde otras
+        # pantallas.
+        self._busy: dict[str, object] = {}
+        if self._tm is not None:
+            self._connect_tasks()
         self._view_mode = "list"
         try:
             import core.settings as _s
@@ -740,7 +748,7 @@ class SearchPage(QWidget):
         root.addWidget(self._loading_bar)
 
         # Área de resultados
-        scroll = QScrollArea()
+        scroll = SmoothScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -754,9 +762,27 @@ class SearchPage(QWidget):
         self._reflow_timer.setInterval(30)
         self._reflow_timer.timeout.connect(self._reflow)
 
-        self._empty = ChibiPlaceholder("yel-chibi-search")
+        self._empty = ChibiPlaceholder("yel-chibi-packages", size=300)
         self._empty.setVisible(False)
         root.addWidget(self._empty, 1)
+
+        # Pantalla de radar mientras la búsqueda aún no ha devuelto nada
+        # (misma animación que la búsqueda de actualizaciones).
+        self._scanning = QWidget()
+        scan_lay = QVBoxLayout(self._scanning)
+        scan_lay.setAlignment(Qt.AlignCenter)
+        scan_lay.setSpacing(4)
+        scan_lay.addWidget(RadarView(), alignment=Qt.AlignHCenter)
+        scan_lay.addSpacing(16)
+        self._scan_title = QLabel(tr("updates_scanning_flight_area"))
+        scan_font = self._scan_title.font()
+        scan_font.setPointSize(scan_font.pointSize() + 5)
+        scan_font.setBold(True)
+        self._scan_title.setFont(scan_font)
+        self._scan_title.setAlignment(Qt.AlignCenter)
+        scan_lay.addWidget(self._scan_title)
+        self._scanning.setVisible(False)
+        root.addWidget(self._scanning, 1)
 
         # Lista VIRTUALIZADA: no hay layout. Solo existen como widgets las
         # tarjetas visibles (+ un colchón), colocadas a mano por índice.
@@ -768,6 +794,8 @@ class SearchPage(QWidget):
         self._last_results: List[Package] = []
         self._items: List[Package] = []
         self._live: dict = {}
+        self._syncing = False
+        self._sync_again = False
         self._list_row_h = 80
         self._row_measured = False
         # IDs ya presentes. Permite añadir respuestas parciales sin
@@ -884,21 +912,37 @@ class SearchPage(QWidget):
         if self._results_widget.height() != total_h or self._results_widget.minimumHeight() != total_h:
             self._results_widget.setFixedHeight(total_h)
         rh = self._row_height()
-        for idx, card in self._live.items():
+        for idx, card in list(self._live.items()):
             r, c = divmod(idx, cols)
             card.setFixedSize(w, rh)
             card.move(x0 + c * (w + _H_GAP), _PAD_V + r * pitch)
         self._sync_visible()
 
     def _sync_visible(self, *_args) -> None:
+        # Crear/destruir tarjetas dispara eventos (scroll, resize) que
+        # vuelven a entrar aquí y modifican _live a mitad de la iteración.
+        if self._syncing:
+            self._sync_again = True
+            return
+        self._syncing = True
+        try:
+            self._sync_visible_now()
+        finally:
+            self._syncing = False
+            if self._sync_again:
+                self._sync_again = False
+                QTimer.singleShot(0, self._sync_visible)
+
+    def _sync_visible_now(self) -> None:
         """Crea/destruye tarjetas según lo que está en pantalla."""
         n = len(self._items)
         live = self._live
         if n == 0:
-            for card in live.values():
+            cards = list(live.values())
+            live.clear()
+            for card in cards:
                 card.hide()
                 card.deleteLater()
-            live.clear()
             return
         cols, w, x0, pitch = self._layout_metrics()
         top = self._scroll.verticalScrollBar().value()
@@ -908,8 +952,8 @@ class SearchPage(QWidget):
         last_row = (top + vh - _PAD_V) // pitch + buf
         first = first_row * cols
         last = min(n, (last_row + 1) * cols)
-        for idx in [i for i in live if i < first or i >= last]:
-            card = live.pop(idx)
+        stale = [live.pop(i) for i in [i for i in live if i < first or i >= last]]
+        for card in stale:
             card.hide()
             card.deleteLater()
         rh = self._row_height()
@@ -952,8 +996,9 @@ class SearchPage(QWidget):
         card = cls(pkg, self._last_query.strip())
         card.clicked.connect(self.app_selected)
         card.install_requested.connect(self._on_install_requested)
-        if self._package_key(pkg) in self._installing:
-            card.set_installing()
+        task = self._busy.get(package_key(pkg))
+        if task is not None:
+            card.set_task(task)
         return card
 
     def _on_install_requested(self, card) -> None:
@@ -969,29 +1014,72 @@ class SearchPage(QWidget):
             )
             if reply != QMessageBox.Yes:
                 return
-        from backend.models import TaskType
-        task = self._tm.submit(card.pkg, TaskType.INSTALL)
-        self._installing[self._package_key(card.pkg)] = task.id
-        card.set_installing()
-        if not getattr(self, "_tm_connected", False):
-            self._tm.task_completed.connect(self._on_task_completed)
-            self._tm_connected = True
+        # submit() emite task_added: _on_task_added registra la tarea y
+        # actualiza la tarjeta.
+        self._tm.submit(card.pkg, TaskType.INSTALL)
+
+    # Estado en vivo de las tareas sobre los paquetes mostrados
+
+    def _connect_tasks(self) -> None:
+        tm = self._tm
+        tm.task_added.connect(self._on_task_added)
+        tm.task_started.connect(self._on_task_changed)
+        tm.task_updated.connect(self._on_task_updated)
+        tm.task_completed.connect(self._on_task_completed)
+        tm.task_cancelled.connect(self._on_task_cancelled)
+        for task in tm.active_tasks:
+            if task.task_type in PACKAGE_TASK_TYPES:
+                self._busy[package_key(task.package)] = task
+
+    def _refresh_task_cards(self, key: str) -> None:
+        task = self._busy.get(key)
+        for card in self._cards():
+            if package_key(card.pkg) == key:
+                card.set_task(task)
+
+    def _on_task_added(self, task) -> None:
+        if task.task_type not in PACKAGE_TASK_TYPES:
+            return
+        key = package_key(task.package)
+        self._busy[key] = task
+        self._refresh_task_cards(key)
+
+    @Slot(str)
+    def _on_task_changed(self, task_id: str) -> None:
+        task = self._tm.get(task_id)
+        if task is not None and task.task_type in PACKAGE_TASK_TYPES:
+            self._refresh_task_cards(package_key(task.package))
+
+    @Slot(str, int, str)
+    def _on_task_updated(self, task_id: str, _progress: int, _status: str) -> None:
+        self._on_task_changed(task_id)
 
     @Slot(str, bool, str)
     def _on_task_completed(self, task_id: str, success: bool, _msg: str) -> None:
-        keys = [k for k, t in self._installing.items() if t == task_id]
-        if not keys:
+        task = self._tm.get(task_id)
+        if task is None or task.task_type not in PACKAGE_TASK_TYPES:
             return
-        for k in keys:
-            self._installing.pop(k, None)
+        key = package_key(task.package)
+        if self._busy.get(key) is task:
+            del self._busy[key]
         if success:
-            from backend.models import PackageStatus
+            new_status = (PackageStatus.NOT_INSTALLED
+                          if task.task_type == TaskType.REMOVE
+                          else PackageStatus.INSTALLED)
             for pkg in self._items:
-                if self._package_key(pkg) in keys:
-                    pkg.status = PackageStatus.INSTALLED
-        for card in self._cards():
-            if self._package_key(card.pkg) in keys:
-                card.refresh_action()
+                if package_key(pkg) == key:
+                    pkg.status = new_status
+        self._refresh_task_cards(key)
+
+    @Slot(str)
+    def _on_task_cancelled(self, task_id: str) -> None:
+        task = self._tm.get(task_id)
+        if task is None:
+            return
+        key = package_key(task.package)
+        if self._busy.get(key) is task:
+            del self._busy[key]
+        self._refresh_task_cards(key)
 
     # API pública
 
@@ -1098,6 +1186,7 @@ class SearchPage(QWidget):
         self._search_active = True
         self._loading_bar.start()
         self._clear_results()
+        self._set_empty_visible(False)
 
         # Cancelar worker anterior
         if self._worker is not None:
@@ -1342,10 +1431,11 @@ class SearchPage(QWidget):
         self._incr_timer.stop()
         self._incr_dirty = False
         self._items = []
-        for card in self._live.values():
+        cards = list(self._live.values())
+        self._live.clear()
+        for card in cards:
             card.hide()
             card.deleteLater()
-        self._live.clear()
         self._rendered_keys.clear()
         self._results_widget.setFixedHeight(0)
 
@@ -1354,7 +1444,19 @@ class SearchPage(QWidget):
             self._empty.set_texts(tr("search_package_not_found"),
                                   tr("search_no_results", q=query))
         self._empty.setVisible(empty)
-        self._scroll.setVisible(not empty)
+        self._sync_scanning()
+
+    def _sync_scanning(self) -> None:
+        scanning = (
+            self._search_active
+            and not self._items
+            and bool(self._last_query.strip())
+            and self._empty.isHidden()
+        )
+        if scanning:
+            self._scan_title.setText(tr("updates_scanning_flight_area"))
+        self._scanning.setVisible(scanning)
+        self._scroll.setVisible(not scanning and self._empty.isHidden())
 
     def _render_results(self, results: List[Package]):
         self._last_results = results
@@ -1365,14 +1467,14 @@ class SearchPage(QWidget):
         # crean widgets para lo visible (ver _sync_visible).
         self._items = list(results)
         self._rendered_keys = {self._package_key(pkg) for pkg in self._items}
+        self._sync_scanning()
         self._scroll.verticalScrollBar().setValue(0)
         self._apply_geometry()
 
     @staticmethod
     def _package_key(pkg: Package) -> str:
         """Clave estable, conservando una tarjeta por fuente."""
-        package_id = str(getattr(pkg, "id", "") or pkg.name)
-        return f"{pkg.source.value}:{package_id}"
+        return package_key(pkg)
 
     def _render_incremental(self, source_key: str | None = None) -> None:
         """Marca datos nuevos y refresca con throttle adaptativo: el primer
@@ -1419,6 +1521,7 @@ class SearchPage(QWidget):
             not filtered and bool(self._last_query.strip()) and not self._search_active,
             self._last_query.strip(),
         )
+        self._sync_scanning()
         self._apply_geometry()
         self._scroll.verticalScrollBar().setValue(scroll_value)
         self._last_flush_at = time.monotonic()

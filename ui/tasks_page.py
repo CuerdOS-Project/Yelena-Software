@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 import time
 from pathlib import Path
@@ -17,7 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSize, QEvent
 from PySide6.QtGui import (
     QColor, QPalette, QPainter,
-    QTextCharFormat, QSyntaxHighlighter, QGuiApplication, QCursor,
+    QTextCharFormat, QSyntaxHighlighter, QGuiApplication, QCursor, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame,
@@ -25,22 +26,38 @@ from PySide6.QtWidgets import (
     QMessageBox, QToolTip, QSizePolicy,
 )
 
+import html
+
 from core.i18n import tr
+from core.svg_icons import svg_data_uri
 from backend.models import Task, TaskState, TaskType
+from backend.op_gate import op_gate
 from backend.task_manager import TaskManager
 from .native_widgets import (
-    NativeProgressBar, CardFrame, BadgeLabel, SegmentedControl,
+    AlertBanner, NativeProgressBar, CardFrame, BadgeLabel, SegmentedControl,
     MultilineElideLabel, GhostRemoveButton, symbolic_icon, _mix,
 )
 from .chibi_widget import ChibiPlaceholder
 from .icon_widget import AppIconWidget
-from .theme import mono_font, scaled_font
+from .theme import mark_terminal, scaled_font
 
 _ACTIVE   = (TaskState.PENDING, TaskState.RUNNING)
 _FINISHED = (TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED)
 
-# Tope de líneas conservadas en la consola (evita congelar la UI).
-_MAX_LINES = 20000
+# Frases de Yelena (ilustración Dreamer) cuando no hay ninguna tarea.
+_DREAMER_PHRASE_KEYS = (
+    "tasks_empty_dreamer_1",
+    "tasks_empty_dreamer_2",
+    "tasks_empty_dreamer_3",
+    "tasks_empty_dreamer_4",
+)
+
+# Tope de líneas conservadas en la consola (evita congelar la UI); igual al
+# del registro de la tarea (backend.models.LOG_MAX_LINES).
+_MAX_LINES = 10000
+
+# Mínimo entre repintados de una tarea con salida a ráfagas (ms).
+_UI_FLUSH_MS = 100
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -263,7 +280,7 @@ class _OutputHighlighter(QSyntaxHighlighter):
             self.rehighlight()
 
     def highlightBlock(self, text: str) -> None:
-        if text.startswith("──"):
+        if text.startswith("==="):
             self.setFormat(0, len(text), self._foot)
         elif _RE_ERR.search(text):
             self.setFormat(0, len(text), self._err)
@@ -285,19 +302,22 @@ class TaskRow(CardFrame):
 
     cancel_requested  = Signal(str)
     retry_requested   = Signal(str)
+    fix_requested     = Signal(str)
     dismiss_requested = Signal(str)
 
     def __init__(self, task: Task, parent=None):
         super().__init__(parent)
         self.task_id = task.id
         self._task = task
-        self._shown = 0               # líneas de log ya volcadas en la consola
+        self._shown = 0               # índice ABSOLUTO de log ya volcado en la consola
+        self._live_shown = False      # el último bloque de la consola es la línea viva
+        self._last_state = None       # estado para el que están pintados badge/botones
         self.setObjectName("appCard")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 8, 12, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
 
         # ── cabecera ─────────────────────────────────────────────────────────
         head = QHBoxLayout()
@@ -305,10 +325,10 @@ class TaskRow(CardFrame):
         pkg = task.package
         head.addWidget(AppIconWidget(
             pkg.name, icon_name=pkg.icon_name, icon_url=pkg.icon_url,
-            size=36, radius=9, fallback_icon_name=pkg.icon_fallback_name))
+            size=44, radius=10, fallback_icon_name=pkg.icon_fallback_name))
 
         info = QVBoxLayout()
-        info.setSpacing(1)
+        info.setSpacing(4)
         self._name = MultilineElideLabel(pkg.name, max_lines=1)
         self._name.setObjectName("cardAppName")
         info.addWidget(self._name)
@@ -326,6 +346,11 @@ class TaskRow(CardFrame):
         _set_icon(self._toggle, "chevron_down")
         self._toggle.toggled.connect(self._on_toggled)
         head.addWidget(self._toggle)
+
+        self._fix_btn = _flat_button(tr("tasks_fix"), tr("tasks_fix_tip"))
+        self._fix_btn.clicked.connect(lambda: self.fix_requested.emit(self.task_id))
+        self._fix_btn.setVisible(False)
+        head.addWidget(self._fix_btn)
 
         self._retry_btn = _flat_button("", tr("tasks_retry"), 34)
         _set_icon(self._retry_btn, "reload")
@@ -348,6 +373,11 @@ class TaskRow(CardFrame):
         self._progress.setRange(0, 100)
         self._progress.setFixedHeight(4)
         root.addWidget(self._progress)
+
+        # ── alerta de error (solo tareas fallidas) ───────────────────────────
+        self._alert = AlertBanner()
+        self._alert.setVisible(False)
+        root.addWidget(self._alert)
 
         # ── salida desplegable ───────────────────────────────────────────────
         self._log_box = QWidget()
@@ -376,7 +406,7 @@ class TaskRow(CardFrame):
         self._console.setReadOnly(True)
         self._console.setLineWrapMode(QPlainTextEdit.NoWrap)
         self._console.setMaximumBlockCount(_MAX_LINES + 2)
-        self._console.setFont(mono_font(self._console.font()))
+        mark_terminal(self._console)
         self._console.setUndoRedoEnabled(False)
         self._console.setFixedHeight(190)
         self._hl = _OutputHighlighter(self._console.document(), _is_dark(self.palette()))
@@ -385,6 +415,10 @@ class TaskRow(CardFrame):
         self._log_box.setVisible(False)
 
         self.refresh()
+        # La paleta (iconos + resaltador) se aplica al construir y cuando
+        # cambia el tema; NUNCA por cada línea: rehighlight() recorre todo el
+        # documento y congelaba la interfaz con salidas largas.
+        self._apply_palette()
 
     # ── API ──────────────────────────────────────────────────────────────────
     @property
@@ -402,39 +436,85 @@ class TaskRow(CardFrame):
         t = self._task
         st = t.state
         active = st in _ACTIVE
-        badge_type, key = _STATE_BADGE[st]
-        self._state_badge.set_badge_type(badge_type)
-        self._state_badge.setText(tr(key).rstrip("….").strip())
+        # Insignia y botones solo cambian con el estado: no tocarlos en cada
+        # línea de salida (cada setText/setVisible provoca relayout).
+        if st != self._last_state:
+            self._last_state = st
+            badge_type, key = _STATE_BADGE[st]
+            self._state_badge.set_badge_type(badge_type)
+            self._state_badge.setText(tr(key).rstrip("….").strip())
+            self._cancel_btn.setVisible(active)
+            self._retry_btn.setVisible(st in _FINISHED)
+            self._refresh_alert()
+            is_rm = t.task_type == TaskType.REMOVE
+            self._fix_btn.setText(tr("tasks_fix_remove" if is_rm else "tasks_fix"))
+            self._fix_btn.setToolTip(
+                tr("tasks_fix_remove_tip" if is_rm else "tasks_fix_tip"))
+            self._fix_btn.setVisible(
+                st == TaskState.FAILED and bool(self.fix_packages()))
+            self._trash.setVisible(st in _FINISHED)
+            self._name.setToolTip(t.package.id)
 
         self._progress.setVisible(active)
         if active and t.progress_indeterminate:
-            self._progress.setRange(0, 0)
+            if self._progress.maximum() != 0:
+                self._progress.setRange(0, 0)
         else:
-            self._progress.setRange(0, 100)
+            if self._progress.maximum() != 100:
+                self._progress.setRange(0, 100)
             self._progress.setValue(t.progress)
-
-        self._cancel_btn.setVisible(active)
-        self._retry_btn.setVisible(st in _FINISHED)
-        self._trash.setVisible(st in _FINISHED)
-        self._name.setToolTip(t.package.id)
         self.refresh_sub()
-        self._apply_palette()
+
+    def _refresh_alert(self) -> None:
+        t = self._task
+        msg = (t.error_message or "").strip()
+        if t.state != TaskState.FAILED or not msg:
+            self._alert.setVisible(False)
+            return
+        deps = self.fix_packages()
+        if deps and t.task_type == TaskType.REMOVE:
+            self._alert.set_alert(
+                "yellow", tr("tasks_remove_deps_title"),
+                tr("tasks_remove_deps_msg", pkgs=", ".join(deps)))
+        elif deps:
+            self._alert.set_alert(
+                "yellow", tr("install_update_first_title"), msg)
+        else:
+            self._alert.set_alert("red", tr("tasks_error_title"), msg)
+        self._alert.setVisible(True)
+
+    def fix_packages(self) -> list[str]:
+        t = self._task
+        if t.task_type not in (TaskType.INSTALL, TaskType.REMOVE):
+            return []
+        from backend.xbps_error_handler import (
+            dependent_packages, shlib_conflict_packages)
+        t.flush_log()
+        text = "\n".join(t.log_lines)
+        if t.task_type == TaskType.REMOVE:
+            return dependent_packages(text)
+        return shlib_conflict_packages(text)
 
     def refresh_sub(self) -> None:
         t = self._task
-        text = f"{_type_label(t.task_type)} · {_fmt_clock(t.started_at or t.created_at)}"
+        parts = [f"{_type_label(t.task_type)}"]
+        clock = _fmt_clock(t.started_at or t.created_at)
         d = _task_duration(t)
         if d is not None:
-            text += f" ({_fmt_duration(d)})"
+            clock += f" ({_fmt_duration(d)})"
+        parts.append(clock)
         if t.state == TaskState.RUNNING:
             status = _clean_line(t.status_text)
             if status:
-                text += f" · {status}"
-        elif t.state == TaskState.FAILED:
-            err = (t.error_message or "").strip().splitlines()
-            if err:
-                text += f" · {err[0]}"
-        self._sub.setText(text)
+                parts.append(status)
+        elif t.state == TaskState.PENDING:
+            key = "task_waiting_update" if op_gate.updates_active else "task_queued_sub"
+            parts.append(tr(key))
+        dot = svg_data_uri(
+            "dot", self._sub.palette().color(QPalette.PlaceholderText).name())
+        sep = f"&nbsp;&nbsp;<img src='{dot}' width='6' height='6'>&nbsp;&nbsp;"
+        self._sub.setTextFormat(Qt.RichText)
+        self._sub.setText(sep.join(html.escape(x) for x in parts))
 
     def on_progress(self) -> None:
         self.refresh()
@@ -459,7 +539,9 @@ class TaskRow(CardFrame):
     def _apply_palette(self) -> None:
         pal = self.palette()
         dark = _is_dark(pal)
-        self._hl.set_dark(dark)
+        if dark != getattr(self, "_hl_dark", None):
+            self._hl_dark = dark
+            self._hl.set_dark(dark)
         _refresh_icons(self)
         pm = symbolic_icon("terminal", color=pal.color(QPalette.WindowText),
                            size=16).pixmap(QSize(16, 16))
@@ -473,6 +555,8 @@ class TaskRow(CardFrame):
             self._reload_output()
         else:
             self._console.clear()
+            self._live_shown = False
+            self._live_last = ""
         self.updateGeometry()
 
     def mousePressEvent(self, e):
@@ -499,42 +583,69 @@ class TaskRow(CardFrame):
 
     def _reload_output(self) -> None:
         t = self._task
-        raw = list(t.log_lines)
-        self._shown = len(raw)
-        lines = [_clean_line(l) for l in raw[-_MAX_LINES:]]
+        new, total, live = t.read_log(0)
+        self._shown = total
+        lines = [_clean_line(l) for l in new[-_MAX_LINES:]]
+        live_text = _clean_line(live) if live else ""
+        if live_text:
+            lines.append(live_text)
         if not lines:
             if t.state == TaskState.FAILED and (t.error_message or "").strip():
                 lines = [t.error_message.strip()]
             elif t.state == TaskState.PENDING:
                 lines = [tr("tasks_output_queued")]
         footer = self._footer()
+        self._live_shown = bool(live_text) and not footer
+        self._live_last = live_text if self._live_shown else ""
         if footer:
             lines += ["", footer]
         self._console.setPlainText("\n".join(lines))
         sb = self._console.verticalScrollBar()
         sb.setValue(sb.maximum())
-        self._update_counter()
+        self._update_counter(live_text != "")
 
     def _sync_output(self) -> None:
+        """Vuelca solo lo nuevo. La barra de descarga («línea viva») se
+        reescribe en su sitio en vez de añadir una línea por cada porcentaje."""
         t = self._task
-        n = len(t.log_lines)
-        if n < self._shown:
+        new, total, live = t.read_log(self._shown)
+        if total < self._shown:
             self._reload_output()
             return
-        if n == self._shown:
+        live_text = _clean_line(live) if live else ""
+        if not new and live_text == self._live_last:
             return
-        new = [_clean_line(l) for l in t.log_lines[self._shown:n]]
-        self._shown = n
         sb = self._console.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
-        self._console.appendPlainText("\n".join(new))
+        doc = self._console.document()
+        cur = QTextCursor(doc)
+        cur.beginEditBlock()
+        cur.movePosition(QTextCursor.End)
+        if self._live_shown:
+            # quitar el bloque de la línea viva anterior (y su separador)
+            cur.movePosition(QTextCursor.StartOfBlock, QTextCursor.KeepAnchor)
+            cur.removeSelectedText()
+            cur.deletePreviousChar()
+        chunk = [_clean_line(l) for l in new]
+        if live_text:
+            chunk.append(live_text)
+        if chunk:
+            cur.movePosition(QTextCursor.End)
+            lead = "" if doc.characterCount() <= 1 else "\n"
+            cur.insertText(lead + "\n".join(chunk))
+        cur.endEditBlock()
+        self._shown = total
+        self._live_shown = bool(live_text)
+        self._live_last = live_text
         if at_bottom:
             sb.setValue(sb.maximum())
-        self._update_counter()
+        self._update_counter(bool(live_text))
 
-    def _update_counter(self) -> None:
+    _live_last = ""
+
+    def _update_counter(self, has_live: bool = False) -> None:
         self._log_title.setText(tr("tasks_output") + " ("
-                                + tr("tasks_output_lines", n=self._shown) + "):")
+                                + tr("tasks_output_lines", n=self._shown + (1 if has_live else 0)) + "):")
         has = self._console.document().characterCount() > 1
         self._copy_btn.setEnabled(has)
         self._save_btn.setEnabled(has)
@@ -581,6 +692,13 @@ class TasksPage(QWidget):
         super().__init__(parent)
         self._tm = task_manager
         self._rows: dict[str, TaskRow] = {}
+        # Tareas con salida nueva pendiente de pintar: se agrupan y se pintan
+        # como mucho cada _UI_FLUSH_MS, sea cual sea la cadencia del proceso.
+        self._dirty: set[str] = set()
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(_UI_FLUSH_MS)
+        self._flush_timer.timeout.connect(self._flush_dirty)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 20)
@@ -632,7 +750,7 @@ class TasksPage(QWidget):
         self._list = QWidget()
         self._list_layout = QVBoxLayout(self._list)
         self._list_layout.setContentsMargins(0, 0, 0, 0)
-        self._list_layout.setSpacing(4)
+        self._list_layout.setSpacing(8)
         self._list_layout.addStretch(1)
 
         wrap = QWidget()
@@ -646,7 +764,7 @@ class TasksPage(QWidget):
         # Estado vacío: chibi + texto centrados en toda el área (horizontal
         # y verticalmente); la lista de tarjetas solo se ve si hay tareas.
         self._empty_lbl = ChibiPlaceholder(
-            "yel-chibi-empty", tr("tasks_empty_list"), size=240)
+            "yel-chibi-dreamer", self._dreamer_phrase(), size=280)
         self._body = QStackedWidget()
         self._body.addWidget(self._scroll)
         self._body.addWidget(self._empty_lbl)
@@ -667,6 +785,7 @@ class TasksPage(QWidget):
         tm.task_completed.connect(self._on_task_finished)
         tm.task_cancelled.connect(self._on_task_finished)
         tm.task_removed.connect(self._on_task_removed)
+        op_gate.changed.connect(self._refresh_pending_rows)
 
         for task in self._tm.all_tasks:        # más nuevas arriba
             self._add_row(task)
@@ -701,6 +820,7 @@ class TasksPage(QWidget):
         row = TaskRow(task)
         row.cancel_requested.connect(self._tm.cancel)
         row.retry_requested.connect(self._retry)
+        row.fix_requested.connect(self._fix)
         row.dismiss_requested.connect(self._tm.remove_task)
         self._rows[task.id] = row
         self._list_layout.insertWidget(0, row)     # arriba; el stretch final empuja hacia arriba
@@ -759,7 +879,18 @@ class TasksPage(QWidget):
             v = self._visible(r.task)
             r.setVisible(v)
             shown += v
-        self._body.setCurrentWidget(self._scroll if shown else self._empty_lbl)
+        if shown:
+            self._body.setCurrentWidget(self._scroll)
+        else:
+            if self._body.currentWidget() is not self._empty_lbl:
+                # Yelena dice algo distinto cada vez que la lista queda vacía.
+                self._empty_lbl.set_texts(self._dreamer_phrase())
+            self._body.setCurrentWidget(self._empty_lbl)
+
+    @staticmethod
+    def _dreamer_phrase() -> str:
+        """Frase aleatoria de Yelena (dormida) para 'no hay tareas'."""
+        return tr(random.choice(_DREAMER_PHRASE_KEYS))
 
     def _tick_clock(self) -> None:
         for r in self._rows.values():
@@ -783,11 +914,22 @@ class TasksPage(QWidget):
 
     @Slot(str, int, str)
     def _on_task_updated(self, task_id: str, _progress: int, _status: str):
-        r = self._rows.get(task_id)
-        if r:
-            r.on_progress()
+        if not self.isVisible():
+            return          # showEvent() resincroniza todo al volver a la página
+        self._dirty.add(task_id)
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
+
+    def _flush_dirty(self) -> None:
+        ids, self._dirty = self._dirty, set()
+        for tid in ids:
+            r = self._rows.get(tid)
+            if r and r.task.state in _ACTIVE:
+                r.on_progress()
 
     def _on_task_finished(self, *args):
+        if args:
+            self._dirty.discard(args[0])
         r = self._rows.get(args[0] if args else "")
         if r:
             r.on_finished()
@@ -796,6 +938,7 @@ class TasksPage(QWidget):
 
     @Slot(str)
     def _on_task_removed(self, task_id: str):
+        self._dirty.discard(task_id)
         r = self._rows.pop(task_id, None)
         if r:
             self._list_layout.removeWidget(r)
@@ -807,6 +950,25 @@ class TasksPage(QWidget):
     def _retry(self, task_id: str) -> None:
         if self._tm.retry(task_id) is not None:
             self._scroll.verticalScrollBar().setValue(0)
+
+    def _fix(self, task_id: str) -> None:
+        pkgs = self._tm.shlib_conflicts(task_id)
+        task = self._tm.get(task_id)
+        if not pkgs or task is None:
+            return
+        reply = QMessageBox.question(
+            self, "Yelena Software",
+            tr("tasks_fix_remove_confirm" if task.task_type == TaskType.REMOVE
+               else "tasks_fix_confirm", name=task.package.name,
+               pkgs="\n".join(f"- {p}" for p in pkgs)),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply == QMessageBox.Yes and self._tm.retry_with_conflicts(task_id):
+            self._scroll.verticalScrollBar().setValue(0)
+
+    def _refresh_pending_rows(self) -> None:
+        for r in self._rows.values():
+            if r.task.state == TaskState.PENDING:
+                r.refresh_sub()
 
     def _refresh_counters(self) -> None:
         states = [r.task.state for r in self._rows.values()]

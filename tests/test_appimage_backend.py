@@ -47,11 +47,12 @@ class AppImageBackendTests(unittest.TestCase):
             stdout="Example App\t1234\t/tmp/example.AppImage\t\tUtility\n",
             returncode=0,
         )
-        packages = appimage_backend.list_installed()
-        run.assert_called_once_with(
-            ["/usr/bin/fpm", "aimg", "list", "--plain"],
-            capture_output=True, text=True, timeout=15, check=False, close_fds=True,
-        )
+        with patch.dict(os.environ, {}, clear=True):
+            packages = appimage_backend.list_installed()
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/fpm", "aimg", "list", "--plain"])
+        self.assertEqual(run.call_args.kwargs["env"]["TERM"], "xterm-256color")
+        self.assertTrue(run.call_args.kwargs["capture_output"])
+        self.assertTrue(run.call_args.kwargs["close_fds"])
         self.assertEqual([package.name for package in packages], ["Example App"])
         self.assertEqual(packages[0].source_path, "/tmp/example.AppImage")
         self.assertEqual(packages[0].size_bytes, 1234)
@@ -102,6 +103,7 @@ class AppImageBackendTests(unittest.TestCase):
             "/usr/bin/fpm", "aimg", "repo", "install", "am-FUSION", "--backend", "appman",
         ])
         self.assertEqual(stream.call_args.kwargs["heartbeat_seconds"], 1.0)
+        self.assertEqual(stream.call_args.kwargs["env"]["TERM"], "xterm-256color")
 
     @patch.object(appimage_backend, "_pkexec_path", return_value=None)
     @patch.object(appimage_backend, "fpm_path", return_value="/usr/bin/fpm")

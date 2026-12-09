@@ -24,6 +24,17 @@ def mono_font(base: QFont, scale: float = 1.0) -> QFont:
     return font
 
 
+def mark_terminal(widget) -> None:
+    """Marca un visor de salida de terminal: fuente monoespaciada nativa del
+    sistema (FixedFont). La propiedad `terminal` la usa el QSS para que el
+    tema no la pise con su familia sans por defecto."""
+    widget.setProperty("terminal", True)
+    widget.setFont(mono_font(widget.font()))
+    st = widget.style()
+    st.unpolish(widget)
+    st.polish(widget)
+
+
 def muted_label(text: str, scale: float = 0.9, italic: bool = False) -> QLabel:
     label = QLabel(text)
     label.setWordWrap(True)
