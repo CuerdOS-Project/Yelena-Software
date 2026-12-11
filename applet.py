@@ -103,6 +103,7 @@ logger = logging.getLogger("yl-soft-applet")
 _CONFIG_DIR = Path.home() / ".config" / "yl-soft"
 _APPLET_CONFIG = _CONFIG_DIR / "applet_config.json"
 _INSTANCE_LOCK = _CONFIG_DIR / "applet.lock"
+_PID_FILE = _CONFIG_DIR / "applet.pid"
 _ICON_ROOT = _ROOT / "resources" / "icons" / "applet"
 _WORKER_SCRIPT = _ROOT / "backend" / "applet_check_worker.py"
 _IPC_SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "yl-soft.sock"
@@ -507,6 +508,8 @@ class YelenaApplet:
             self._mode = "interval"
             self._interval = 12 * 60 * 60
 
+        self._recheck_requested = False
+        signal.signal(signal.SIGUSR2, self._on_sigusr2)
         self._signals = _Signals()
         self._signals.check_finished.connect(self._on_check_finished)
         self._load_cached_updates()
@@ -523,6 +526,9 @@ class YelenaApplet:
         self._activity_timer.start()
 
         QTimer.singleShot(1200, lambda: self._start_check(manual=False))
+
+    def _on_sigusr2(self, *_args) -> None:
+        self._recheck_requested = True
 
     def _load_cached_updates(self) -> None:
         try:
@@ -647,6 +653,9 @@ class YelenaApplet:
     def _poll_system_update(self) -> None:
         if self._shutting_down:
             return
+        if self._recheck_requested:
+            self._recheck_requested = False
+            QTimer.singleShot(1000, lambda: self._start_check(manual=False))
         active = is_system_update_active()
         if self._was_system_updating and not active:
             # Solo se vuelve a comprobar si la actualización terminó bien.
@@ -681,6 +690,9 @@ class YelenaApplet:
         )
         self._worker_thread = thread
         thread.start()
+        # Si la tienda está abierta, que muestre la búsqueda en Actualizaciones
+        # igual que si se hubiera lanzado desde allí.
+        self._send_gui_command(b"check-started")
 
     def _run_check_process(self, generation: int) -> None:
         command = [sys.executable, str(_WORKER_SCRIPT)]
@@ -728,26 +740,41 @@ class YelenaApplet:
 
     @staticmethod
     def _terminate_process_group(proc: subprocess.Popen) -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except OSError:
+        """Termina SOLO el worker propio (y sus hijos) que lanzó este applet.
+
+        Nunca envía señales por nombre (sin pkill/killall) ni a un grupo ajeno:
+        solo se señala el grupo si el proceso sigue sin recoger (su PID no
+        puede haberse reutilizado) y es líder de su propia sesión, distinto
+        del grupo del applet.
+        """
+        def _own_group() -> Optional[int]:
+            if proc.poll() is not None:
+                return None  # ya recogido: el PID podría ser de otro proceso
             try:
-                proc.terminate()
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                return None
+            if pgid != proc.pid or pgid == os.getpgrp():
+                return None
+            return pgid
+
+        def _signal(sig: int) -> None:
+            pgid = _own_group()
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, sig)
+                elif proc.poll() is None:
+                    proc.send_signal(sig)
             except OSError:
                 pass
+
+        _signal(signal.SIGTERM)
         try:
             proc.wait(timeout=3)
+            return
         except subprocess.TimeoutExpired:
             pass
-        try:
-            # Aunque el worker principal haya salido, no dejar procesos hijos
-            # del gestor de paquetes vivos reteniendo el lock compartido.
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            if proc.poll() is None:
-                proc.kill()
+        _signal(signal.SIGKILL)
         try:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -780,17 +807,24 @@ class YelenaApplet:
                 self._notify(tr("error_applet_notif_title"), error[:300])
             else:
                 self._notify(tr("error_applet_notif_title"), tr("error_applet_notif_body"))
+            # La tienda abierta debe salir de la pantalla de búsqueda también
+            # cuando la comprobación falla.
+            self._send_gui_reload()
         self._apply_timer_mode()
 
-    def _send_gui_reload(self) -> None:
+    def _send_gui_command(self, command: bytes) -> None:
+        """Avisa a la tienda si está abierta; si no lo está, no pasa nada."""
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(0.5)
             sock.connect(str(_IPC_SOCKET))
-            sock.sendall(b"reload\n")
+            sock.sendall(command + b"\n")
             sock.close()
         except OSError:
             pass
+
+    def _send_gui_reload(self) -> None:
+        self._send_gui_command(b"reload")
 
     def _notify(self, title: str, body: str) -> None:
         if self._tray and self._tray.isVisible():
@@ -895,6 +929,11 @@ class YelenaApplet:
             self._terminate_process_group(proc)
         if self._tray:
             self._tray.hide()
+        try:
+            if _PID_FILE.read_text().strip() == str(os.getpid()):
+                _PID_FILE.unlink()
+        except OSError:
+            pass
 
 
 def shutil_which(command: str) -> Optional[str]:
@@ -923,6 +962,11 @@ def main() -> int:
     if lock_fd is None:
         logger.info("Applet already running; exiting")
         return 0
+
+    try:
+        _PID_FILE.write_text(str(os.getpid()))
+    except OSError as exc:
+        logger.warning("Could not write applet pid file: %s", exc)
 
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
     # Lanzado desde un terminal/systemd en GNOME el app ID ya viene asignado y Qt

@@ -187,6 +187,11 @@ def _flat_button(text: str, tip: str = "", w: int | None = None,
 # Etiqueta elidida
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _source_icon(pkg):
+    from .pkg_icons import PkgTypeBadge
+    return PkgTypeBadge.for_package(pkg, 26)
+
+
 class _ElidedLabel(QLabel):
     """Etiqueta de una línea que elide con '…' en vez de forzar el ancho
     mínimo de su contenedor. `muted` la atenúa mezclándola con el fondo."""
@@ -337,7 +342,7 @@ class TaskRow(CardFrame):
         info.addWidget(self._sub)
         head.addLayout(info, stretch=1)
 
-        self._src_badge = BadgeLabel(pkg.source_label, pkg.badge_type, show_icon=False)
+        self._src_badge = _source_icon(pkg)
         head.addWidget(self._src_badge)
         self._state_badge = BadgeLabel("", "task_pending", show_icon=False)
         head.addWidget(self._state_badge)

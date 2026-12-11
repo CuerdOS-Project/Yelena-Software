@@ -464,49 +464,9 @@ class MainWindow(QMainWindow):
     # System font
 
     def _apply_system_font(self):
-        kde_font = self._read_kde_font()
-        if kde_font:
-            QApplication.setFont(kde_font)
-            return
-        gtk_font = self._read_gtk_font()
-        if gtk_font:
-            QApplication.setFont(gtk_font)
-            return
-        db = QFontDatabase()
-        for family in ("Inter", "Cantarell", "Noto Sans", "Ubuntu", "DejaVu Sans"):
-            if family in db.families():
-                QApplication.setFont(QFont(family, 10))
-                return
-
-    def _read_kde_font(self) -> QFont | None:
-        import configparser
-        kdeglobals = os.path.expanduser("~/.config/kdeglobals")
-        if not os.path.exists(kdeglobals):
-            return None
-        try:
-            cfg = configparser.ConfigParser()
-            cfg.read(kdeglobals)
-            font_str = cfg.get("General", "font", fallback="")
-            if font_str:
-                parts = font_str.split(",")
-                return QFont(parts[0], int(parts[1]) if len(parts) > 1 else 10)
-        except Exception:
-            pass
-        return None
-
-    def _read_gtk_font(self) -> QFont | None:
-        try:
-            r = subprocess.run(
-                ["gsettings", "get", "org.gnome.desktop.interface", "font-name"],
-                capture_output=True, text=True, timeout=1,
-            )
-            val = r.stdout.strip().strip("'\"")
-            if val:
-                parts = val.rsplit(" ", 1)
-                return QFont(parts[0], int(parts[1]) if len(parts) > 1 else 10)
-        except Exception:
-            pass
-        return None
+        """No fuerza ninguna fuente: se queda la que Qt 6 toma del sistema
+        (platform theme), p. ej. Fira Sans."""
+        return
 
     # Header superior (búsqueda + pestañas + ajustes/acerca de)
 
@@ -1734,6 +1694,10 @@ class MainWindow(QMainWindow):
         group.setExclusive(True)
         for index in range(combo.count()):
             action = menu.addAction(combo.itemText(index))
+            key = combo.itemData(index)
+            if isinstance(key, str):
+                from .pkg_icons import source_key_icon
+                action.setIcon(source_key_icon(key, 18))
             action.setCheckable(True)
             action.setChecked(index == combo.currentIndex())
             group.addAction(action)
@@ -1772,6 +1736,11 @@ class MainWindow(QMainWindow):
             show_hidden.setChecked(page._hidden_chk.isChecked())
             show_hidden.setToolTip(page._hidden_chk.toolTip())
             show_hidden.toggled.connect(page._hidden_chk.setChecked)
+
+            menu.addSeparator()
+            research = menu.addAction(tr("search_research"))
+            research.setToolTip(tr("search_research_tooltip"))
+            research.triggered.connect(page.research)
 
         menu.aboutToShow.connect(lambda: self._options_btn.setChecked(True))
         menu.aboutToHide.connect(lambda m=menu: self._options_menu_closed(m))
@@ -2263,9 +2232,19 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     @Slot()
+    def applet_check_started(self):
+        """El applet empezó a buscar actualizaciones: se muestra la búsqueda
+        en Actualizaciones como si se hubiera lanzado desde aquí. No roba el
+        foco ni sube la ventana."""
+        self._nav_to(PAGE_UPDATES)
+        self._notify_updates_sync(True)
+
+    @Slot()
     def reload_from_applet(self):
         """El applet terminó una comprobación: refresca estado y lista sin
         construir la página de Actualizaciones si todavía no existe."""
+        if not self._auto_sync_running:
+            self._notify_updates_sync(False)
         self._refresh_status_dot()
         page = self._pages[PAGE_UPDATES]
         if page is not None:

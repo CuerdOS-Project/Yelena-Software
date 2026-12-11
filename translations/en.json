@@ -231,7 +231,7 @@
   "updates_backends_unavailable": "Backends not available",
   "btn_install_selected": "Install selection",
   "btn_clean_cache": "Clean cache",
-  "version_label": "1.3",
+  "version_label": "1.3.2",
   "loading": "Loading…",
   "loading_catalog": "Loading catalog",
   "loading_preparing": "Preparing application catalog…",
@@ -305,6 +305,7 @@
   "updates_type_security": "Critical security update",
   "updates_type_normal": "Regular package update",
   "updates_type_flatpak": "Flatpak application",
+  "updates_type_system": "System package",
   "updates_col_size": "Size",
   "top_apps": "Featured apps",
   "updates_retry": "Retry",
@@ -582,5 +583,12 @@
   "updates_progress_verify": "Verifying packages…",
   "updates_progress_install": "Updating package {counter}: {name}",
   "updates_progress_configure": "Configuring package {counter}: {name}",
-  "updates_scanning_flight_area": "Scanning the flight area…"
+  "updates_scanning_flight_area": "Scanning the flight area…",
+  "search_filters": "Filters",
+  "search_filters_tooltip": "Source, view, sort and hidden options",
+  "search_view_label": "View",
+  "search_research": "Search again",
+  "search_research_tooltip": "Repeat the search ignoring cached results",
+  "updates_self_first": "A new version of Yelena Software is available ({old} → {new}). It fixes bugs, so it will be installed before the rest of the system and the app will restart. Other updates will stay pending.\n\nUpdate now?",
+  "updates_self_restart": "Yelena Software was updated. It will now restart so you can continue with the other updates."
 }

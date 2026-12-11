@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import (
+    QElapsedTimer,
     Qt, QSize, QRectF, QPointF, QEvent, QTimer,
     QPropertyAnimation, QEasingCurve, Property, Signal, QVariantAnimation,
 )
@@ -23,9 +24,15 @@ class SlidingLoadingBar(QWidget):
     """Barra fina indeterminada: un segmento se desliza de izquierda a
     derecha y rebota en bucle mientras `start()` está activo. Pensada
     para indicar "hay una búsqueda en curso" sin depender de un
-    porcentaje real de progreso."""
+    porcentaje real de progreso.
 
-    def __init__(self, parent=None, height: int = 3):
+    Con `fade=True` aparece y desaparece fundiéndose. En ese modo el
+    widget nunca se oculta: reserva siempre su alto para que el contenido
+    de debajo no salte."""
+
+    _MIN_SHOWN_MS = 600   # evita un destello si la carga es instantánea
+
+    def __init__(self, parent=None, height: int = 3, fade: bool = False):
         super().__init__(parent)
         self.setFixedHeight(height)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -40,7 +47,20 @@ class SlidingLoadingBar(QWidget):
         self._anim.setEasingCurve(QEasingCurve.InOutSine)
         self._anim.setLoopCount(-1)
 
-        self.setVisible(False)
+        self._fade = fade
+        if not fade:
+            self._opacity = 1.0
+            self.setVisible(False)
+            return
+
+        self._opacity = 0.0
+        self._fade_anim = QPropertyAnimation(self, b"barOpacity", self)
+        self._fade_anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self._fade_anim.finished.connect(self._on_fade_finished)
+        self._shown_at = QElapsedTimer()
+        self._out_timer = QTimer(self)
+        self._out_timer.setSingleShot(True)
+        self._out_timer.timeout.connect(lambda: self._fade_to(0.0, 350))
 
     def _get_frac(self) -> float:
         return self._frac
@@ -51,7 +71,42 @@ class SlidingLoadingBar(QWidget):
 
     barFrac = Property(float, _get_frac, _set_frac)
 
+    def _get_opacity(self) -> float:
+        return self._opacity
+
+    def _set_opacity(self, v: float) -> None:
+        self._opacity = v
+        self.update()
+
+    barOpacity = Property(float, _get_opacity, _set_opacity)
+
+    def _fade_to(self, target: float, duration: int) -> None:
+        self._fade_anim.stop()
+        self._fade_anim.setDuration(duration)
+        self._fade_anim.setStartValue(self._opacity)
+        self._fade_anim.setEndValue(target)
+        self._fade_anim.start()
+
+    def _on_fade_finished(self) -> None:
+        if self._opacity <= 0.0:
+            self._halt()
+
+    def _halt(self) -> None:
+        self._running = False
+        self._anim.stop()
+        self._frac = 0.0
+        self.update()
+
     def start(self) -> None:
+        if self._fade:
+            # Si estaba desapareciendo, vuelve a aparecer desde donde iba.
+            self._out_timer.stop()
+            if not self._running:
+                self._running = True
+                self._anim.start()
+                self._shown_at.start()
+            self._fade_to(1.0, 250)
+            return
         if self._running:
             return
         self._running = True
@@ -59,17 +114,20 @@ class SlidingLoadingBar(QWidget):
         self._anim.start()
 
     def stop(self) -> None:
-        self._running = False
-        self._anim.stop()
-        self._frac = 0.0
+        if self._fade:
+            if self._running:
+                wait = self._MIN_SHOWN_MS - self._shown_at.elapsed()
+                self._out_timer.start(max(0, wait))
+            return
+        self._halt()
         self.setVisible(False)
-        self.update()
 
     def paintEvent(self, event) -> None:
         if not self._running:
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(self._opacity)
         track_color = QApplication.palette().color(QPalette.Mid)
         track_color.setAlpha(60)
         p.setPen(Qt.NoPen)
@@ -1554,11 +1612,20 @@ class GhostRemoveButton(QPushButton):
 class SegmentedControl(QFrame):
     """Selector segmentado de filtros rápidos ([ Todo ][ XBPS ]...): un
     único grupo exclusivo con el mismo aspecto que la barra de pestañas
-    principal. Emite `changed(key)` al cambiar de segmento."""
+    principal. Emite `changed(key)` al cambiar de segmento.
+
+    Cada elemento puede ser (clave, texto) o (clave, texto, clave_de_icono);
+    con icono de origen se muestra junto al texto. En modo compacto
+    (`set_compact(True)`, cuando no hay sitio) los segmentos con icono
+    muestran el icono (1,25 veces más grande) y solo el contador; el texto
+    completo pasa a tooltip."""
 
     changed = Signal(str)
 
-    def __init__(self, items: "list[tuple[str, str]]", parent=None):
+    ICON_SIZE = 16
+    ICON_SIZE_COMPACT = 20    # 16 × 1,25
+
+    def __init__(self, items: "list[tuple]", parent=None):
         super().__init__(parent)
         from PySide6.QtWidgets import QButtonGroup
         self.setObjectName("tabsBar")
@@ -1568,7 +1635,12 @@ class SegmentedControl(QFrame):
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self._buttons: dict[str, NavButton] = {}
-        for key, label in items:
+        self._labels: dict[str, str] = {}
+        self._counts: dict[str, int] = {}
+        self._icon_keys: dict[str, str] = {}
+        self._compact = False
+        for item in items:
+            key, label = item[0], item[1]
             btn = NavButton(label)
             btn.setCheckable(True)
             btn.setMinimumHeight(0)
@@ -1577,14 +1649,62 @@ class SegmentedControl(QFrame):
             self._group.addButton(btn)
             lay.addWidget(btn)
             self._buttons[key] = btn
+            self._labels[key] = label
+            if len(item) > 2 and item[2]:
+                self._icon_keys[key] = item[2]
+            self._apply_button(key)
             btn.clicked.connect(lambda _c=False, k=key: self.changed.emit(k))
         if items:
             self._buttons[items[0][0]].setChecked(True)
 
-    def set_label(self, key: str, text: str) -> None:
-        btn = self._buttons.get(key)
-        if btn is not None:
-            btn.setText(text)
+    def _apply_button(self, key: str) -> None:
+        from .pkg_icons import source_key_icon
+        btn = self._buttons[key]
+        icon_key = self._icon_keys.get(key)
+        if not icon_key:
+            btn.setText(self._labels[key])
+            btn.setToolTip("")
+            return
+        if self._compact:
+            # Sin sitio: icono (1,25×) + solo el contador.
+            size = self.ICON_SIZE_COMPACT
+            count = self._counts.get(key)
+            btn.setText("" if count is None else str(count))
+            btn.setToolTip(self._labels[key])
+            btn.setMinimumWidth(size + 18)
+        else:
+            size = self.ICON_SIZE
+            btn.setText(self._labels[key])
+            btn.setToolTip("")
+            btn.setMinimumWidth(64)
+        btn.setIcon(source_key_icon(icon_key, size))
+        btn.setIconSize(QSize(size, size))
+
+    def set_label(self, key: str, text: str, count: "int | None" = None) -> None:
+        if key in self._buttons:
+            self._labels[key] = text
+            if count is None:
+                self._counts.pop(key, None)
+            else:
+                self._counts[key] = count
+            self._apply_button(key)
+
+    def set_compact(self, compact: bool) -> None:
+        if compact == self._compact:
+            return
+        self._compact = compact
+        for key in self._buttons:
+            self._apply_button(key)
+        self.updateGeometry()
+
+    def full_width(self) -> int:
+        """Ancho que ocuparía con texto e iconos (independiente del modo)."""
+        was = self._compact
+        self.set_compact(False)
+        self.layout().activate()
+        width = self.sizeHint().width()
+        self.set_compact(was)
+        return width
 
     def set_current(self, key: str) -> None:
         btn = self._buttons.get(key)

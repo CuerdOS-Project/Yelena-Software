@@ -50,7 +50,7 @@ _BRAND_ACCENT   = "#61bd95"   # acento único de Yelena Original (ver CSDS_Previ
                               # nunca varía entre secciones de la app.
 
 CSDS_QSS_TEMPLATE = """
-* { font-family: cantarell, sans-serif; font-size: 13px; outline: none; }
+* { outline: none; }
 QMainWindow { background: #383838; }
 QWidget { background: #383838; color: #ebebeb; }
 QPushButton { border: 1px solid transparent; border-radius: 6px; padding: 6px 16px; color: #ebebeb; }
@@ -62,12 +62,12 @@ QPushButton:default { border: 2px solid {ACCENT}; }
 QPushButton:flat { border: none; background: transparent; }
 QPushButton:flat:hover { background: #444444; }
 QLabel { border: none; background: transparent; color: #ebebeb; }
-QRadioButton { color: #ebebeb; spacing: 6px; font-size: 13px; background: transparent; border: none; }
+QRadioButton { color: #ebebeb; spacing: 6px; background: transparent; border: none; }
 QRadioButton::indicator { width: 16px; height: 16px; border-radius: 8px; border: 2px solid #5c5c5c; background: #383838; }
 QRadioButton::indicator:checked { background: {ACCENT}; border-color: {ACCENT}; image: none; }
 QRadioButton::indicator:hover { border-color: #7a7a7a; }
 QRadioButton:hover { color: {ACCENT}; }
-QCheckBox { color: #ebebeb; font-size: 13px; spacing: 6px; background: transparent; border: none; }
+QCheckBox { color: #ebebeb; spacing: 6px; background: transparent; border: none; }
 QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 2px solid #5c5c5c; background: #383838; }
 QCheckBox::indicator:checked { background: {ACCENT}; border-color: {ACCENT}; }
 QCheckBox::indicator:hover { border-color: #7a7a7a; }
@@ -94,7 +94,6 @@ QLineEdit:focus { border-color: {ACCENT}; }
 QLineEdit:disabled { color: #606060; }
 QTextEdit { background: #202020; color: #c0c0c0; border: 1px solid #4a4a4a; border-radius: 6px; padding: 8px; }
 QPlainTextEdit { background: #202020; color: #c0c0c0; border: 1px solid #4a4a4a; border-radius: 6px; padding: 8px; }
-QTextEdit[terminal="true"], QPlainTextEdit[terminal="true"] { font-family: "{MONO_FAMILY}"; font-size: {MONO_PT}pt; }
 QListWidget { background: #303030; color: #ebebeb; border: 1px solid #4a4a4a; border-radius: 8px; outline: none; }
 QListWidget::item { padding: 9px 14px; border-radius: 5px; }
 QListWidget::item:selected { background: {ACCENT}; color: #ffffff; }
@@ -269,13 +268,9 @@ def detect_system_accent_color(app: Optional[QApplication] = None) -> str:
 
 def _apply_csds(app: QApplication, accent: str) -> None:
     app.setStyle("Fusion")
-    from PySide6.QtGui import QFontDatabase
-    mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-    pt = mono.pointSizeF() if mono.pointSizeF() > 0 else 10
-    app.setStyleSheet(CSDS_QSS_TEMPLATE
-                      .replace("{ACCENT}", accent)
-                      .replace("{MONO_FAMILY}", mono.family())
-                      .replace("{MONO_PT}", f"{pt:g}"))
+    # Familia y tamaño de fuente (incluida la monoespaciada) los decide Qt 6;
+    # la hoja de estilos no los fija.
+    app.setStyleSheet(CSDS_QSS_TEMPLATE.replace("{ACCENT}", accent))
 
 
 def _apply_breeze(app: QApplication) -> bool:

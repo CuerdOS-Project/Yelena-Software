@@ -49,6 +49,15 @@ def _sep() -> QFrame:
     return f
 
 
+def _is_applet_pid(pid: int) -> bool:
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return any(part.endswith(b"applet.py") or part.endswith(b"yl-soft-applet")
+               for part in cmdline)
+
+
 def _read_applet_pid() -> int | None:
     """Lee el PID del applet desde el lock file. Devuelve None si no existe o no es válido."""
     try:
@@ -56,7 +65,7 @@ def _read_applet_pid() -> int | None:
         pid = int(text)
         # Verificar que el proceso realmente existe
         os.kill(pid, 0)
-        return pid
+        return pid if _is_applet_pid(pid) else None
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
         return None
 

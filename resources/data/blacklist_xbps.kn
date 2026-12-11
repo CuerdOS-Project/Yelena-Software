@@ -37,7 +37,11 @@ name:yelena-software
 name:k-hello
 name:kron-installer
 name:runittools
+name:kaon
+name:kontrol
+name:kapper
 name:oomox-*
+name:plashen
 
 # ── KERNELS E INITRAMFS ──────────────────────────────────────
 name:linux
@@ -789,3 +793,14 @@ name:xfwm4
 name:zenity
 name:xournal
 name:deadbeef-*
+name:lxqt
+name:inxi
+name:xcur2png
+name:xapps
+name:xapp-symbolic-icons
+name:enable-fq_codel
+name:amiri-font
+name:dav1d
+name:dmidecode
+name:flac
+name:glxinfo

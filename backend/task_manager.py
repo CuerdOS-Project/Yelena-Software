@@ -32,6 +32,15 @@ except ImportError:
 _APPLET_PID_FILE = Path.home() / ".config" / "yl-soft" / "applet.pid"
 
 
+def _is_applet_pid(pid: int) -> bool:
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return any(part.endswith(b"applet.py") or part.endswith(b"yl-soft-applet")
+               for part in cmdline)
+
+
 def _notify_applet_update_done() -> None:
     """Avisa al applet (si está corriendo) que una instalación/actualización/
     remoción terminó, vía SIGUSR2, para que reprograme su re-chequeo en
@@ -40,7 +49,8 @@ def _notify_applet_update_done() -> None:
     pero nada se lo enviaba, así que esta notificación nunca llegaba."""
     try:
         pid = int(_APPLET_PID_FILE.read_text().strip())
-        os.kill(pid, signal.SIGUSR2)
+        if _is_applet_pid(pid):
+            os.kill(pid, signal.SIGUSR2)
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
         pass
     except Exception:
