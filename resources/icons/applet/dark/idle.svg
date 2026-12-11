@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-label="Yelena idle">
-  <g fill="none" stroke="#f1f5f9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="22" height="22" rx="4"/><path d="M5 11h22M10 5v6M22 5v6"/><rect x="9" y="16" width="5" height="6" rx="1"/><path d="M18 16h5M18 20h5"/></g>
-  <path d="M0 0h32v32H0z" fill="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-label="Yelena up to date">
+  <path d="M16 4.5a11.5 11.5 0 1 1 0 23a11.5 11.5 0 1 1 0-23z" fill="none" stroke="#f1f5f9" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.5 16.5l4 4l7.5-8.5" fill="none" stroke="#4cd08c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

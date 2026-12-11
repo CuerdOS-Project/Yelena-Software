@@ -254,7 +254,8 @@ class AppDetailPage(QWidget):
         badge_row = QHBoxLayout()
         badge_row.setSpacing(8)
         badge_row.setContentsMargins(0, 6, 0, 0)
-        self._source_badge = BadgeLabel("", "flatpak", show_icon=False)
+        from .pkg_icons import PkgTypeBadge
+        self._source_badge = PkgTypeBadge("flatpak", 26)
         badge_row.addWidget(self._source_badge)
 
         self._installed_badge = BadgeLabel(tr("badge_installed"), "installed", show_icon=False)
@@ -476,11 +477,7 @@ class AppDetailPage(QWidget):
         self._arch_badge.setVisible(pkg.is_32bit)
         self._arch_warning_lbl.setVisible(pkg.is_32bit)
 
-        if pkg.source == PackageSource.FLATPAK:
-            self._source_badge.set_badge_type("flatpak")
-        else:
-            self._source_badge.set_badge_type(pkg.badge_type)
-        self._source_badge.setText(pkg.source_label)
+        self._source_badge.set_package(pkg)
 
         # Stars
         if pkg.rating > 0:

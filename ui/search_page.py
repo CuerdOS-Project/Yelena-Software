@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, Signal, QThread, Slot, QTimer, QEvent, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QFrame, QSizePolicy, QPushButton,
-    QComboBox, QMessageBox, QToolButton, QProgressBar,
+    QComboBox, QMessageBox, QToolButton, QProgressBar, QMenu,
 )
 
 from backend.models import Package, PackageSource, PackageStatus, TaskType
@@ -20,8 +20,12 @@ from backend.system_detect import show_xbps, show_flatpak, show_appimage
 from core.i18n import tr
 from .icon_widget import AppIconWidget
 from .chibi_widget import ChibiPlaceholder
+from .pkg_icons import source_key_icon
+from .app_grid import (
+    CARD_H, CARD_SPACING, build_card_body, card_width, content_width, grid_columns,
+)
 from .radar_widget import RadarView
-from PySide6.QtGui import QPalette
+from PySide6.QtGui import QPalette, QActionGroup
 from .theme import Surface
 from .task_status import (
     ElideLabel, PACKAGE_TASK_TYPES, apply_progress, make_progress_bar,
@@ -31,6 +35,7 @@ from .task_status import (
 from .native_widgets import (
     BadgeLabel, CardFrame, MultilineElideLabel, CompactInstallButton,
     SlidingLoadingBar, SmoothScrollArea, symbolic_icon, highlight_html,
+    attach_hover_lift,
 )
 
 # El backend puede devolver muchos paquetes, pero no tiene sentido crear miles
@@ -404,15 +409,10 @@ class _ResultCardBase(CardFrame):
         return self._sub_lbl, self._bar
 
     def _source_chip(self, pkg: Package) -> QWidget:
-        chip = Surface(radius=7.0, tint=0.1, border=0.0)
-        lay = QHBoxLayout(chip)
-        lay.setContentsMargins(7, 2, 7, 2)
-        lbl = QLabel(pkg.source_label)
-        lbl.setObjectName("cardSource")
-        lbl.setToolTip(pkg.source_label)
-        lay.addWidget(lbl)
-        chip.setFixedHeight(chip.sizeHint().height())
-        return chip
+        """Icono de origen (sistema / Flatpak / AppImage); la etiqueta de
+        texto queda como tooltip."""
+        from .pkg_icons import PkgTypeBadge
+        return PkgTypeBadge.for_package(pkg, 24)
 
     def _action_button(self) -> CompactInstallButton:
         self._action_btn = CompactInstallButton(tr("install"))
@@ -512,42 +512,27 @@ class SearchResultCard(_ResultCardBase):
 
 
 class SearchResultTile(_ResultCardBase):
-    """Tarjeta vertical con icono grande (vista de cuadrícula)."""
+    """Tarjeta de cuadrícula: la MISMA que usa Inicio (ver app_grid), con el
+    botón de instalar y el estado de la tarea en lugar de la insignia."""
 
     def __init__(self, pkg: Package, query: str = "", parent=None):
         super().__init__(parent)
         self.pkg = pkg
-        self.setObjectName("appTile")
+        self.setObjectName("appCard")
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(210)
+        self.setFixedHeight(CARD_H)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 12)
-        layout.setSpacing(6)
-
-        top = QHBoxLayout()
-        top.addWidget(AppIconWidget(
-            pkg.name, icon_name=pkg.icon_name, icon_url=pkg.icon_url,
-            size=64, radius=16, fallback_icon_name=_pkg_fallback_icon(pkg),
-        ))
-        top.addStretch()
-        top.addWidget(self._source_chip(pkg), 0, Qt.AlignTop)
-        layout.addLayout(top)
+        attach_hover_lift(self, max_blur=18.0)
 
         name = self._name_label(pkg, query)
         name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        layout.addWidget(name)
-
-        sub, bar = self._sub_widgets(pkg)
-        layout.addWidget(sub)
-        layout.addStretch()
-        layout.addWidget(bar)
-
-        bottom = QHBoxLayout()
-        bottom.addStretch()
-        bottom.addWidget(self._action_button())
-        layout.addLayout(bottom)
+        self._bar = make_progress_bar()
+        self._bar.setVisible(False)
+        body = build_card_body(self, pkg, name_widget=name, bar=self._bar,
+                               trailing=self._action_button())
+        # La descripción pasa a ser la línea del proceso mientras hay tarea.
+        self._sub_lbl = body.desc
+        self._tech_name = pkg.summary
         self._wire_clicks()
 
 
@@ -713,16 +698,12 @@ class SearchPage(QWidget):
         bar_lay.setContentsMargins(0, 0, 0, 0)
         bar_lay.setSpacing(8)
 
-        # Una sola línea compacta: [Fuente (n) ▾] ··· [lista][cuadrícula] [⚠] [Orden ▾].
-        # La fuente es un desplegable (con contador) en vez de una fila de
-        # pestañas, y la etiqueta "Ordenar" pasa a tooltip: así la barra cabe
-        # en la misma línea del buscador (ver attach_filter_bar).
+        # Una sola línea compacta: [Filtros ▾] [↻ Rebuscar].
+        # Fuente, vista, ocultos y orden viven ahora en UN único botón
+        # desplegable; los widgets originales (combos y botones) se conservan
+        # ocultos como "estado" para reutilizar su lógica y el menú superior.
         self._source_names = {"all": tr("filter_all"), "xbps": tr("filter_xbps"),
                               "flatpak": tr("filter_flatpak"), "appimage": tr("filter_appimage")}
-        self._source_combo.setMinimumContentsLength(11)
-        self._source_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        bar_lay.addWidget(self._source_combo)
-        bar_lay.addStretch(1)
 
         self._view_list_btn = _IconToggleButton("view_list", tr("view_list"))
         self._view_grid_btn = _IconToggleButton("view_grid", tr("view_grid"))
@@ -730,12 +711,35 @@ class SearchPage(QWidget):
         self._view_grid_btn.clicked.connect(lambda: self._set_view_mode("grid"))
         self._view_list_btn.setChecked(self._view_mode == "list")
         self._view_grid_btn.setChecked(self._view_mode == "grid")
-        bar_lay.addWidget(self._view_list_btn)
-        bar_lay.addWidget(self._view_grid_btn)
-        bar_lay.addSpacing(6)
-        bar_lay.addWidget(self._hidden_chk)
-        self._sort_combo.setToolTip(tr("search_sort_label").rstrip(" :："))
-        bar_lay.addWidget(self._sort_combo)
+        right_lay.addWidget(self._view_list_btn)
+        right_lay.addWidget(self._view_grid_btn)
+
+        self._filters_btn = QToolButton()
+        self._filters_btn.setObjectName("searchFiltersButton")
+        self._filters_btn.setCursor(Qt.PointingHandCursor)
+        self._filters_btn.setIcon(symbolic_icon("sliders", size=16))
+        self._filters_btn.setIconSize(QSize(16, 16))
+        self._filters_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._filters_btn.setPopupMode(QToolButton.InstantPopup)
+        self._filters_btn.setFixedHeight(30)
+        self._filters_btn.setToolTip(tr("search_filters_tooltip"))
+        self._filters_menu = QMenu(self._filters_btn)
+        self._filters_menu.aboutToShow.connect(self._rebuild_filters_menu)
+        self._filters_btn.setMenu(self._filters_menu)
+        bar_lay.addWidget(self._filters_btn)
+
+        self._research_btn = QToolButton()
+        self._research_btn.setObjectName("searchResearchButton")
+        self._research_btn.setCursor(Qt.PointingHandCursor)
+        self._research_btn.setIcon(symbolic_icon("reload", size=16))
+        self._research_btn.setIconSize(QSize(16, 16))
+        self._research_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._research_btn.setText(tr("search_research"))
+        self._research_btn.setFixedHeight(30)
+        self._research_btn.setToolTip(tr("search_research_tooltip"))
+        self._research_btn.clicked.connect(self.research)
+        bar_lay.addWidget(self._research_btn)
+        self._update_filters_btn()
         self._filter_bar = bar
         self._root_layout = root
         root.addWidget(bar)
@@ -872,16 +876,14 @@ class SearchPage(QWidget):
     def _compute_columns(self) -> int:
         if self._view_mode != "grid":
             return 1
-        return max(1, min(4, int(self._viewport_width() * 0.96) // 250))
+        return grid_columns(content_width(self._viewport_width()))
 
     def _search_card_width(self) -> int:
         """Lista: 60% del área visible (mín. 360 px, máx. el área), centrada.
-        Cuadrícula: ~96% repartido entre las columnas."""
+        Cuadrícula: misma densidad que Inicio (app_grid)."""
         avail = self._viewport_width()
         if self._view_mode == "grid":
-            cols = max(1, self._grid_columns)
-            spacing = _H_GAP
-            return max(1, (int(avail * 0.96) - spacing * (cols - 1)) // cols)
+            return card_width(content_width(avail), self._grid_columns)
         return max(1, min(avail - 8, max(360, int(avail * 0.60))))
 
     def _reflow(self) -> None:
@@ -893,29 +895,36 @@ class SearchPage(QWidget):
         self._apply_geometry()
 
     def _row_height(self) -> int:
-        return 210 if self._view_mode == "grid" else self._list_row_h
+        return CARD_H if self._view_mode == "grid" else self._list_row_h
 
     def _layout_metrics(self):
         cols = max(1, self._grid_columns)
         w = self._search_card_width()
-        total_w = cols * w + (cols - 1) * _H_GAP
+        gap = self._h_gap()
+        total_w = cols * w + (cols - 1) * gap
         x0 = max(0, (self._viewport_width() - total_w) // 2)
-        pitch = self._row_height() + _V_GAP
+        pitch = self._row_height() + self._v_gap()
         return cols, w, x0, pitch
+
+    def _h_gap(self) -> int:
+        return CARD_SPACING if self._view_mode == "grid" else _H_GAP
+
+    def _v_gap(self) -> int:
+        return CARD_SPACING if self._view_mode == "grid" else _V_GAP
 
     def _apply_geometry(self) -> None:
         self._grid_columns = self._compute_columns()
         cols, w, x0, pitch = self._layout_metrics()
         n = len(self._items)
         rows = -(-n // cols)
-        total_h = (_PAD_V * 2 + rows * pitch - _V_GAP) if rows else 0
+        total_h = (_PAD_V * 2 + rows * pitch - self._v_gap()) if rows else 0
         if self._results_widget.height() != total_h or self._results_widget.minimumHeight() != total_h:
             self._results_widget.setFixedHeight(total_h)
         rh = self._row_height()
         for idx, card in list(self._live.items()):
             r, c = divmod(idx, cols)
             card.setFixedSize(w, rh)
-            card.move(x0 + c * (w + _H_GAP), _PAD_V + r * pitch)
+            card.move(x0 + c * (w + self._h_gap()), _PAD_V + r * pitch)
         self._sync_visible()
 
     def _sync_visible(self, *_args) -> None:
@@ -972,7 +981,7 @@ class SearchPage(QWidget):
                     QTimer.singleShot(0, self._apply_geometry)
             r, c = divmod(idx, cols)
             card.setFixedSize(w, rh)
-            card.move(x0 + c * (w + _H_GAP), _PAD_V + r * pitch)
+            card.move(x0 + c * (w + self._h_gap()), _PAD_V + r * pitch)
             card.show()
             live[idx] = card
 
@@ -1105,6 +1114,64 @@ class SearchPage(QWidget):
     def force_search(self):
         self._debounce.stop()
         self._run_search()
+
+    def research(self) -> None:
+        """Rebusca la consulta actual ignorando la caché de resultados."""
+        if not self._last_query.strip():
+            return
+        from core import search_cache
+        search_cache.invalidate()
+        self.force_search()
+
+    # Botón único de filtros
+
+    def _active_filter_count(self) -> int:
+        return (int(self._active_source != "all")
+                + int(self._show_hidden)
+                + int(self._sort_mode != "relevance"))
+
+    def _update_filters_btn(self) -> None:
+        n = self._active_filter_count()
+        label = tr("search_filters")
+        self._filters_btn.setText(f"{label} ({n})" if n else label)
+
+    def _rebuild_filters_menu(self) -> None:
+        m = self._filters_menu
+        m.clear()
+
+        def radio_group(title, entries, current, on_pick, icons=None):
+            m.addSection(title)
+            group = QActionGroup(m)
+            group.setExclusive(True)
+            for idx, text in enumerate(entries):
+                act = m.addAction(text)
+                act.setCheckable(True)
+                act.setChecked(idx == current)
+                if icons:
+                    act.setIcon(icons[idx])
+                group.addAction(act)
+                act.triggered.connect(lambda _c=False, i=idx: on_pick(i))
+
+        radio_group(tr("search_source_label"),
+                    [self._source_combo.itemText(i) for i in range(self._source_combo.count())],
+                    self._source_combo.currentIndex(),
+                    self._source_combo.setCurrentIndex,
+                    icons=[source_key_icon(k, 18) for k in self._source_modes])
+        radio_group(tr("search_view_label"),
+                    [tr("view_list"), tr("view_grid")],
+                    0 if self._view_mode == "list" else 1,
+                    lambda i: self._set_view_mode("list" if i == 0 else "grid"))
+        radio_group(tr("search_sort_label").rstrip(" :："),
+                    [self._sort_combo.itemText(i) for i in range(self._sort_combo.count())],
+                    self._sort_combo.currentIndex(),
+                    self._sort_combo.setCurrentIndex)
+
+        m.addSeparator()
+        hidden = m.addAction(tr("search_show_hidden"))
+        hidden.setCheckable(True)
+        hidden.setChecked(self._show_hidden)
+        hidden.setToolTip(tr("search_show_hidden_tooltip"))
+        hidden.toggled.connect(self._hidden_chk.setChecked)
 
     # Selector de fuente
 
@@ -1424,6 +1491,7 @@ class SearchPage(QWidget):
         """Actualiza la lista de resultados con lo que hay hasta ahora."""
         all_results = self._get_all_results()
         filtered    = self._filter_results(all_results)
+        self._update_filters_btn()
         self._emit_summary(len(filtered))
         self._render_results(filtered)
 

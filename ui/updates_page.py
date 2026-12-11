@@ -7,6 +7,7 @@ import html
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Optional
@@ -32,6 +33,7 @@ from backend.update_status import update_status
 from backend.models import Package, PackageSource
 from backend.blacklist import is_blacklisted
 from backend.update_progress import UpdateProgress
+from backend.self_update import build_self_update_cmds, find_self_update
 from backend.update_activity import (
     begin_system_update,
     end_system_update,
@@ -237,10 +239,14 @@ class UpdateRow(QFrame):
             badge.setFixedWidth(24)
             badge.setAlignment(Qt.AlignCenter)
             root.addWidget(badge)
-        elif pkg_type_raw in ("flatpak", "appimage"):
-            tag = QLabel("Flatpak" if pkg_type_raw == "flatpak" else "AppImage")
-            tag.setObjectName("sectionSub")
-            root.addWidget(tag)
+
+        # Icono de origen: avioneta de la distro (sistema), cubo (Flatpak) o
+        # archivo (AppImage). Siempre visible para distinguirlos de un vistazo.
+        try:
+            from .pkg_icons import PkgTypeBadge, pkg_kind
+            root.addWidget(PkgTypeBadge(pkg_kind(upd), 26))
+        except Exception:
+            pass
 
         arch = upd.get("arch", "") or ""
         tip = tr("updates_col_tooltip_type").format(type=type_label)
@@ -722,11 +728,6 @@ class _ProcessManager:
                         os.killpg(os.getpgid(self.current_process.pid), signal.SIGKILL)
                 except Exception:
                     pass
-        for prog in ("flatpak", "xbps-install"):
-            try:
-                subprocess.run(["pkill", "-KILL", "-f", prog], timeout=2, capture_output=True)
-            except Exception:
-                pass
 
     def is_running(self) -> bool:
         return self.current_process is not None and self.current_process.poll() is None
@@ -1762,6 +1763,9 @@ class UpdatesPage(QWidget):
             self._show_error_with_output(health_issue.message)
             return
 
+        if self._update_self_first():
+            return
+
         total_dl = sum(u.get("download_size", 0) for u in self._available)
         msg = tr("updates_confirm_all").format(n=len(self._available))
         if total_dl > 0:
@@ -1792,6 +1796,39 @@ class UpdatesPage(QWidget):
 
         self._mark_db_installing(ordered)
         self._run_commands(cmds, "OP_INSTALL_ALL", packages=ordered)
+
+    def _update_self_first(self) -> bool:
+        """Si hay una versión mayor de Yelena Software, se instala sola antes
+        que nada y se reinicia. True = no seguir con la operación pedida."""
+        target = find_self_update(self._available)
+        if target is None or self._pkg_mgr != "xbps":
+            return False
+        msg = tr("updates_self_first").format(
+            old=target.get("current_version", ""), new=target.get("new_version", ""))
+        if QMessageBox.question(
+            self, "Yelena Software", msg, QMessageBox.Yes | QMessageBox.No
+        ) != QMessageBox.Yes:
+            return True
+
+        self._output.clear()
+        self._set_busy(True)
+        self._signals.pulse_start.emit()
+        self._signals.set_status.emit(tr("updates_installing_selected"))
+        self._proc_mgr.cancelled = False
+
+        cmds = build_self_update_cmds(self._available, target)
+        names = {cmd[-1] for cmd in cmds}
+        packages = [u for u in self._available
+                    if u.get("type") == "xbps" and u.get("name") in names]
+        self._mark_db_installing(packages)
+        self._run_commands(cmds, "OP_SELF", packages=packages)
+        return True
+
+    def _restart_app(self) -> None:
+        """Reemplaza el proceso para cargar el código recién instalado."""
+        QMessageBox.information(self, "Yelena Software", tr("updates_self_restart"))
+        os.execv(sys.executable,
+                 [sys.executable, os.path.abspath(sys.argv[0]), "--updates"])
 
     @staticmethod
     def _appimage_update_cmds(names) -> list:
@@ -1834,6 +1871,9 @@ class UpdatesPage(QWidget):
         health_issue = _xbps_err.check_xbps_health()
         if health_issue is not None:
             self._show_error_with_output(health_issue.message)
+            return
+
+        if self._update_self_first():
             return
 
         msg = tr("updates_confirm_selected").format(n=len(selected))
@@ -1958,7 +1998,7 @@ class UpdatesPage(QWidget):
         # Secuencia final: primero el grupo root (una sola auth), luego flatpak
         all_cmds = grouped_root + flatpak_cmds + aimg_cmds
 
-        is_install = operation in ("OP_INSTALL_ALL", "OP_INSTALL_SEL") and bool(all_cmds)
+        is_install = operation in ("OP_INSTALL_ALL", "OP_INSTALL_SEL", "OP_SELF") and bool(all_cmds)
 
         def _abort_already_updating():
             self._signals.set_status.emit(tr("applet_updating_body"))
@@ -2144,6 +2184,8 @@ class UpdatesPage(QWidget):
             self._install_all()
         elif operation == "OP_INSTALL_SEL":
             self._install_selected()
+        elif operation == "OP_SELF":
+            self._install_all()
         elif operation == "OP_CLEAN":
             self._clean_cache()
 
@@ -2176,6 +2218,11 @@ class UpdatesPage(QWidget):
             # pantalla aquí; se vuelve a la vista normal, donde el aviso de
             # error indica que la comprobación no se pudo completar.
             self._page_stack.setCurrentWidget(self._content_widget)
+
+        if success and operation == "OP_SELF":
+            update_status.clear_error()
+            self._restart_app()
+            return
 
         if success:
             update_status.clear_error()
@@ -2226,6 +2273,7 @@ class UpdatesPage(QWidget):
                 op_label = {
                     "OP_INSTALL_ALL": tr("updates_op_install_all"),
                     "OP_INSTALL_SEL": tr("updates_op_install_sel"),
+                    "OP_SELF":        tr("updates_op_install_sel"),
                     "OP_REFRESH":     tr("applet_check_now"),
                     "OP_CLEAN":       tr("updates_op_clean"),
                 }.get(operation, operation)
@@ -2256,6 +2304,7 @@ class UpdatesPage(QWidget):
                 op_label = {
                     "OP_INSTALL_ALL": tr("updates_op_install_all"),
                     "OP_INSTALL_SEL": tr("updates_op_install_sel"),
+                    "OP_SELF":        tr("updates_op_install_sel"),
                     "OP_REFRESH":     tr("applet_check_now"),
                     "OP_CLEAN":       tr("updates_op_clean"),
                 }.get(operation, operation)

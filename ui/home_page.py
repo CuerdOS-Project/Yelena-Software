@@ -24,6 +24,9 @@ from .native_widgets import (
 )
 from core.i18n import tr, tr_category, get_current_language
 from core.catalog import rank_home_apps
+from .app_grid import (
+    GRID_COLS, CARD_H, CARD_SPACING, build_card_body, content_width, grid_columns,
+)
 
 
 def _pkg_fallback_icon(pkg: Package) -> str:
@@ -125,12 +128,18 @@ def _pkg_group(pkg: Package) -> str:
 
 _BANNER_CACHE_DIR = Path(os.path.expanduser("~/.cache/vera_shop/banners"))
 
-_GRID_COLS    = 4
-_CARD_H       = 184
-_CARD_SPACING = 10
+# Densidad de la cuadrícula: definida en app_grid y compartida con Búsqueda.
+_GRID_COLS    = GRID_COLS
+_CARD_H       = CARD_H
+_CARD_SPACING = CARD_SPACING
 _POPULAR_APPS_LIMIT = 30
 
 _SPINNER_FRAMES = list(range(10))   # fotogramas del arco giratorio (vectorial)
+
+
+def _source_icon(pkg):
+    from .pkg_icons import PkgTypeBadge
+    return PkgTypeBadge.for_package(pkg, 26)
 
 
 class _SpinnerWidget(QWidget):
@@ -277,57 +286,7 @@ class AppCard(CardFrame):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         attach_hover_lift(self, max_blur=18.0)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(4)
-
-        # Icono + badge
-        top = QHBoxLayout()
-        icon = AppIconWidget(
-            pkg.name, icon_name=pkg.icon_name, icon_url=pkg.icon_url,
-            size=40, radius=10,
-            fallback_icon_name=_pkg_fallback_icon(pkg),
-        )
-        top.addWidget(icon)
-        top.addStretch()
-
-        badge = BadgeLabel(pkg.source_label, pkg.badge_type, show_icon=False)
-        top.addWidget(badge)
-        if pkg.is_32bit:
-            top.addWidget(BadgeLabel(
-                tr("badge_32bit"), "architecture",
-                tooltip=tr("warning_32bit"), show_icon=False,
-            ))
-        layout.addLayout(top)
-
-        # El nombre ocupa una línea y se elide si no cabe.
-        name_lbl = MultilineElideLabel(pkg.name, max_lines=1)
-        name_lbl.setObjectName("cardAppName")
-        layout.addWidget(name_lbl)
-
-        # Descripción — hasta 3 líneas (altura fija, así todas las tarjetas
-        # miden lo mismo) y, si aún así no cabe, se elide con "…" en un
-        # límite de palabra, nunca a media palabra.
-        desc_lbl = MultilineElideLabel(pkg.summary, max_lines=3)
-        desc_lbl.setObjectName("cardAppDesc")
-        layout.addWidget(desc_lbl)
-
-        # Versión y peso
-        meta_row = QHBoxLayout()
-        meta_row.setSpacing(8)
-        if pkg.version:
-            ver_lbl = QLabel(f"v{pkg.version}")
-            ver_lbl.setObjectName("cardVersion")
-            meta_row.addWidget(ver_lbl)
-        if pkg.size_bytes > 0:
-            size_lbl = QLabel(pkg.size_str)
-            size_lbl.setObjectName("cardSize")
-            meta_row.addWidget(size_lbl)
-        meta_row.addStretch()
-        if pkg.is_installed:
-            ins = BadgeLabel(tr("badge_installed"), "installed", show_icon=False)
-            meta_row.addWidget(ins)
-        layout.addLayout(meta_row)
+        build_card_body(self, pkg)
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
@@ -926,17 +885,13 @@ class HomePage(QWidget):
             self._render_category_grid(pkgs)
 
     def _compute_cols(self) -> int:
-        w = self._content_width()
-        if w < 460:  return 1
-        if w < 680:  return 2
-        if w < 920:  return 3
-        return 4
+        return grid_columns(self._content_width())
 
     def _content_width(self) -> int:
         """Ancho del área de contenido (destacadas + grid): 80% del ancho
         de la ventana, para que "Explorar" no se estire de punta a
         punta en pantallas anchas (ver _apply_responsive_layout)."""
-        return max(360, int(self.width() * 0.8))
+        return content_width(self.width())
 
     def _apply_responsive_layout(self):
         """Ajusta márgenes y nº de columnas al ancho actual. Se llama en

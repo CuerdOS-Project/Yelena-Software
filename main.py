@@ -113,6 +113,8 @@ class _IpcBridge(_QObject):
             w.raise_only()
         elif cmd == "reload":
             w.reload_from_applet()
+        elif cmd == "check-started":
+            w.applet_check_started()
 
 
 _ipc_bridge = None
@@ -159,7 +161,7 @@ def main():
 
     # Debe coincidir con el nombre del .desktop para que el compositor
     QCoreApplication.setApplicationName("yl-soft")
-    QCoreApplication.setApplicationVersion("1.3")
+    QCoreApplication.setApplicationVersion("1.3.2")
     QCoreApplication.setOrganizationName("CuerdOS")
 
     app = QApplication(sys.argv)

@@ -5,7 +5,7 @@ from typing import List
 
 from PySide6.QtCore import (
     Qt, Signal, QThread, Slot, QTimer, QPropertyAnimation, QEasingCurve,
-    QObject, QEvent,
+    QObject, QEvent, QSize,
 )
 from PySide6.QtGui import QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
@@ -25,7 +25,7 @@ from .theme import scaled_font
 from .chibi_widget import ChibiPlaceholder
 from .native_widgets import (
     BadgeLabel, CardFrame, GhostRemoveButton, MultilineElideLabel,
-    SegmentedControl, animate_grid_reflow,
+    SegmentedControl, SlidingLoadingBar, animate_grid_reflow,
 )
 
 GRID_COLUMNS = 4          # valor por defecto / fallback antes del primer resize
@@ -57,6 +57,11 @@ def _child_is_button(widget, pos) -> bool:
 
 
 # Installed Row
+
+def _source_icon(pkg):
+    from .pkg_icons import PkgTypeBadge
+    return PkgTypeBadge.for_package(pkg, 26)
+
 
 class _SmoothWheel(QObject):
     """Rueda de ratón con avance amplio y animado; el touchpad se deja intacto."""
@@ -127,7 +132,7 @@ class InstalledRow(CardFrame):
         info.addWidget(ver_lbl)
         layout.addLayout(info, stretch=1)
 
-        badge = BadgeLabel(pkg.source_label, pkg.badge_type, show_icon=False)
+        badge = _source_icon(pkg)
         layout.addWidget(badge)
         if pkg.is_32bit:
             layout.addWidget(BadgeLabel(
@@ -181,7 +186,7 @@ class InstalledTile(CardFrame):
         top_row.addWidget(icon)
         top_row.addStretch()
 
-        badge = BadgeLabel(pkg.source_label, pkg.badge_type, show_icon=False)
+        badge = _source_icon(pkg)
         top_row.addWidget(badge, 0, Qt.AlignTop)
         if pkg.is_32bit:
             top_row.addWidget(BadgeLabel(
@@ -349,7 +354,7 @@ class InstalledPage(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 20)
-        root.setSpacing(10)
+        root.setSpacing(0)   # separaciones explícitas más abajo
 
         # Controles ocultos que el menú superior manipula; no se muestran
         # junto al campo de búsqueda.
@@ -413,12 +418,29 @@ class InstalledPage(QWidget):
         source_labels = {"all": tr("filter_all"), "flatpak": tr("filter_flatpak"),
                          "xbps": tr("filter_xbps"), "appimage": tr("filter_appimage")}
         self._source_names = source_labels
+        self._source_bar = bar
         self._source_seg = SegmentedControl(
-            [(k, source_labels[k]) for k in self._source_modes])
+            [(k, source_labels[k], None if k == "all" else k)
+             for k in self._source_modes])
         self._source_seg.changed.connect(self._filter_source)
-        # Con una sola fuente solo habría "Todo": se oculta.
+        # Con una sola fuente solo habría "Todo": se oculta (ver
+        # _update_source_compact, que también alterna con el desplegable).
         self._source_seg.setVisible(len(self._source_modes) > 1)
         bar_lay.addWidget(self._source_seg)
+
+        # Modo Phosh (menú compacto): en vez de segmentos, un desplegable.
+        from .pkg_icons import source_key_icon
+        self._source_dd = QComboBox()
+        self._source_dd.setObjectName("installedSourceDropdown")
+        for k in self._source_modes:
+            self._source_dd.addItem(source_key_icon(k, 18), source_labels[k], k)
+        self._source_dd.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self._source_dd.currentIndexChanged.connect(
+            lambda i: self._filter_source(self._source_modes[i])
+            if 0 <= i < len(self._source_modes) else None)
+        self._source_dd.setVisible(False)
+        bar_lay.addWidget(self._source_dd)
+        self._source_counts: dict = {}
 
         bar_lay.addStretch(1)
 
@@ -439,13 +461,12 @@ class InstalledPage(QWidget):
             bar_lay.addWidget(add_ai_btn)
         root.addWidget(bar)
 
-        # Status / loading label
-        self._status_lbl = QLabel(tr("loading"))
-        self._status_lbl.setObjectName("sectionSub")
-        # El estado solo se muestra durante la carga real; al finalizar se
-        # oculta por completo para no dejar un mensaje residual en pantalla.
-        self._status_lbl.setToolTip(tr("loading"))
-        root.addWidget(self._status_lbl)
+        # Barra de carga (la misma de búsqueda) con fundido. Ocupa parte del
+        # hueco entre filtros y lista, así que no desplaza nada al aparecer.
+        root.addSpacing(4)
+        self._loading_bar = SlidingLoadingBar(self, fade=True)
+        root.addWidget(self._loading_bar)
+        root.addSpacing(3)
 
         # Vista de lista
         list_scroll = QScrollArea()
@@ -531,7 +552,6 @@ class InstalledPage(QWidget):
         self._all_pkgs = [p for plist in cached.values() for p in plist]
         if not self._reconcile_rows():
             self._apply_filter()
-        self._status_lbl.setVisible(False)
         return True
 
     def _start_loader(self, use_cache_first: bool = False):
@@ -543,28 +563,16 @@ class InstalledPage(QWidget):
         if use_cache_first:
             self._load_from_cache()
 
-        self._status_lbl.setVisible(True)
+        self._loading_bar.start()
         self._pending_sources = set()
         self._sources_done = False
-        # Determinar qué fuentes se van a cargar para el aviso de estado
         import core.settings as app_settings
-        parts = []
         if show_flatpak() and app_settings.get_bool("show_flatpak"):
             self._pending_sources.add("flatpak")
-            parts.append("Flatpak")
         if show_xbps()    and app_settings.get_bool("show_xbps"):
             self._pending_sources.add("xbps")
-            parts.append("CuerdOS")
         if show_appimage():
             self._pending_sources.add("appimage")
-            parts.append("AppImage")
-
-        if parts:
-            self._status_lbl.setText(
-                tr("loading") + f" ({', '.join(parts)}…)"
-            )
-        else:
-            self._status_lbl.setText(tr("loading"))
 
         loader = InstalledLoader(self)
         self._loader = loader
@@ -596,21 +604,12 @@ class InstalledPage(QWidget):
         if not self._reconcile_rows():
             self._apply_filter()
 
-        # Actualizar aviso: fuentes que aún faltan
-        if self._pending_sources:
-            self._status_lbl.setText(
-                tr("loading") + f" ({', '.join(s.upper() for s in self._pending_sources)}…)"
-            )
-
     @Slot()
     def _on_all_done(self):
         self._sources_done = True
-        # Flatpak con cero resultados también es una fuente terminada. No
-        # mantener ningún indicador de carga visible después de all_done.
-        self._status_lbl.setVisible(False)
-        # El loader ya terminó; la cola visual puede continuar unos ticks,
-        # pero no debemos volver a presentar "cargando apps" como si faltara
-        # una fuente del sistema.
+        # Con una recarga pendiente la barra sigue: no parpadea entre ambas.
+        if not self._reload_pending:
+            self._loading_bar.stop()
         try:
             from backend import installed_cache
             installed_cache.save_cache(self._pkgs_by_source)
@@ -658,6 +657,11 @@ class InstalledPage(QWidget):
                 self._source_combo.blockSignals(False)
         if hasattr(self, "_source_seg"):
             self._source_seg.set_current(key)
+        dd = getattr(self, "_source_dd", None)
+        if dd is not None and key in self._source_modes:
+            dd.blockSignals(True)
+            dd.setCurrentIndex(self._source_modes.index(key))
+            dd.blockSignals(False)
         self._apply_filter()
 
     def _on_search_changed(self, text: str):
@@ -735,7 +739,57 @@ class InstalledPage(QWidget):
             "appimage": sum(1 for p in pkgs if p.source == PackageSource.APPIMAGE),
         }
         for key in self._source_modes:
-            self._source_seg.set_label(key, f"{self._source_names[key]} ({counts[key]})")
+            self._source_seg.set_label(
+                key, f"{self._source_names[key]} ({counts[key]})", counts[key])
+        self._source_counts = counts
+        self._update_source_compact()
+
+    def _update_source_compact(self) -> None:
+        """Filtros de fuente según espacio y modo.
+
+        Normal: segmentos con icono + texto (+ contador). Sin sitio: icono +
+        solo contador. Modo Phosh: un desplegable, que también se reduce a
+        icono + contador cuando falta espacio."""
+        seg = getattr(self, "_source_seg", None)
+        dd = getattr(self, "_source_dd", None)
+        bar = getattr(self, "_source_bar", None)
+        if seg is None or dd is None or bar is None:
+            return
+        multi = len(self._source_modes) > 1
+        phosh = app_settings.get_bool("nav_menu")
+        seg.setVisible(multi and not phosh)
+        dd.setVisible(multi and phosh)
+        if not multi:
+            return
+        lay = bar.layout()
+        used, n = 0, 0
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            if w is None or w is seg or w is dd or not w.isVisibleTo(bar):
+                continue
+            used += w.minimumWidth() if w is self._local_search else w.sizeHint().width()
+            n += 1
+        m = lay.contentsMargins()
+        avail = bar.width() - m.left() - m.right() - used - lay.spacing() * (n + 1)
+
+        counts = getattr(self, "_source_counts", {})
+        full = {k: (f"{self._source_names[k]} ({counts[k]})" if k in counts
+                    else self._source_names[k]) for k in self._source_modes}
+        if phosh:
+            fm = dd.fontMetrics()
+            full_w = max(fm.horizontalAdvance(t) for t in full.values()) + 18 + 44
+            compact = full_w > avail
+            for i, k in enumerate(self._source_modes):
+                short = str(counts[k]) if (compact and k in counts) else full[k]
+                dd.setItemText(i, short)
+                dd.setItemData(i, full[k], Qt.ToolTipRole)
+            dd.setIconSize(QSize(20, 20) if compact else QSize(16, 16))
+        else:
+            seg.set_compact(seg.full_width() > avail)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_source_compact()
 
     def show_search(self) -> None:
         self._local_search.setVisible(True)
@@ -1007,6 +1061,7 @@ class InstalledPage(QWidget):
         m = 12 if event.size().width() < 500 else 20
         self.layout().setContentsMargins(m, 16, m, 20)
         self._update_list_width(event.size().width())
+        self._update_source_compact()
 
         # Solo relayoutear la cuadrícula si el ancho actual implicaría un
         # número de columnas distinto (2/3/4/6) al que está usando ahora;
@@ -1027,35 +1082,6 @@ class InstalledPage(QWidget):
         visible_keys = {_pkg_key(p) for p in visible_pkgs}
         self._layout_grid(visible_pkgs, visible_keys)
         self._fade_in_grid()
-        self._show_transient_status(tr("installed_grid_resizing"), duration_ms=500)
-
-    def _show_transient_status(self, text: str, duration_ms: int = 600) -> None:
-        """Muestra brevemente un mensaje de estado (p. ej. 'reacomodando
-        cuadrícula…') y restaura el texto anterior al terminar. También se
-        deja como tooltip en la etiqueta de estado por si el mensaje
-        desaparece antes de que el usuario llegue a leerlo."""
-        previous = self._status_lbl.text()
-        self._status_lbl.setText(text)
-        self._status_lbl.setToolTip(text)
-
-        timer = getattr(self, "_status_restore_timer", None)
-        if timer is None:
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            self._status_restore_timer = timer
-        else:
-            timer.stop()
-            try:
-                timer.timeout.disconnect()
-            except (TypeError, RuntimeError):
-                pass
-
-        def _restore():
-            self._status_lbl.setText(previous)
-            self._status_lbl.setToolTip("")
-
-        timer.timeout.connect(_restore)
-        timer.start(duration_ms)
 
     def _fade_in_grid(self):
         """Transición ligera (fade) al recolocar la cuadrícula tras un

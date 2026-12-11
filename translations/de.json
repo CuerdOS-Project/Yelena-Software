@@ -231,7 +231,7 @@
   "updates_backends_unavailable": "Backends nicht verfügbar",
   "btn_install_selected": "Auswahl installieren",
   "btn_clean_cache": "Cache leeren",
-  "version_label": "1.3",
+  "version_label": "1.3.2",
   "loading": "Wird geladen…",
   "loading_catalog": "Katalog wird geladen",
   "loading_preparing": "Anwendungskatalog wird vorbereitet…",
@@ -305,6 +305,7 @@
   "updates_type_security": "Kritisches Sicherheitsupdate",
   "updates_type_normal": "Reguläres Paketupdate",
   "updates_type_flatpak": "Flatpak-Anwendung",
+  "updates_type_system": "Systempaket",
   "updates_col_size": "Größe",
   "top_apps": "Empfohlene Apps",
   "updates_retry": "Erneut versuchen",
@@ -582,5 +583,12 @@
   "updates_progress_verify": "Pakete werden überprüft…",
   "updates_progress_install": "Paket {counter} wird aktualisiert: {name}",
   "updates_progress_configure": "Paket {counter} wird konfiguriert: {name}",
-  "updates_scanning_flight_area": "Flugbereich wird gescannt…"
+  "updates_scanning_flight_area": "Flugbereich wird gescannt…",
+  "search_filters": "Filter",
+  "search_filters_tooltip": "Quelle, Ansicht, Sortierung und versteckte Pakete",
+  "search_view_label": "Ansicht",
+  "search_research": "Neu suchen",
+  "search_research_tooltip": "Suche ohne zwischengespeicherte Ergebnisse wiederholen",
+  "updates_self_first": "Eine neue Version von Yelena Software ist verfügbar ({old} → {new}). Sie behebt Fehler und wird daher vor dem übrigen System installiert; danach startet die Anwendung neu. Andere Aktualisierungen bleiben ausstehend.\n\nJetzt aktualisieren?",
+  "updates_self_restart": "Yelena Software wurde aktualisiert und wird neu gestartet, damit die übrigen Aktualisierungen fortgesetzt werden können."
 }

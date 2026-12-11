@@ -19,8 +19,10 @@ def scaled_font(base: QFont, scale: float = 1.0, bold: bool = False, italic: boo
 
 
 def mono_font(base: QFont, scale: float = 1.0) -> QFont:
+    # Fuente monoespaciada tal cual la entrega Qt 6 (familia y tamaño).
     font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-    font.setPointSizeF(base.pointSizeF() * scale)
+    if scale != 1.0 and font.pointSizeF() > 0:
+        font.setPointSizeF(font.pointSizeF() * scale)
     return font
 
 

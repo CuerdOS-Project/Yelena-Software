@@ -231,7 +231,7 @@
   "updates_backends_unavailable": "Backends no disponibles",
   "btn_install_selected": "Instalar selección",
   "btn_clean_cache": "Limpiar caché",
-  "version_label": "1.3",
+  "version_label": "1.3.2",
   "loading": "Cargando…",
   "loading_catalog": "Cargando catálogo",
   "loading_preparing": "Preparando el catálogo de aplicaciones…",
@@ -305,6 +305,7 @@
   "updates_type_security": "Actualización crítica de seguridad",
   "updates_type_normal": "Actualización de paquete normal",
   "updates_type_flatpak": "Aplicación Flatpak",
+  "updates_type_system": "Paquete del sistema",
   "updates_col_size": "Tamaño",
   "top_apps": "Apps destacadas",
   "updates_retry": "Reintentar",
@@ -582,5 +583,12 @@
   "updates_progress_verify": "Verificando paquetes…",
   "updates_progress_install": "Actualizando paquete {counter}: {name}",
   "updates_progress_configure": "Configurando paquete {counter}: {name}",
-  "updates_scanning_flight_area": "Escaneando el área de vuelo…"
+  "updates_scanning_flight_area": "Escaneando el área de vuelo…",
+  "search_filters": "Filtros",
+  "search_filters_tooltip": "Opciones de fuente, vista, orden y ocultos",
+  "search_view_label": "Vista",
+  "search_research": "Rebuscar",
+  "search_research_tooltip": "Repite la búsqueda ignorando los resultados en caché",
+  "updates_self_first": "Hay una nueva versión de Yelena Software ({old} → {new}). Corrige errores, así que se instalará antes que el resto del sistema y la aplicación se reiniciará. Las demás actualizaciones quedarán pendientes.\n\n¿Actualizar ahora?",
+  "updates_self_restart": "Yelena Software se actualizó. Se va a reiniciar para continuar con las demás actualizaciones."
 }

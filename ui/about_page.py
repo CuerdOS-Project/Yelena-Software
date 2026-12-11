@@ -22,6 +22,7 @@ from core.svg_icons import svg_pixmap
 from .native_widgets import CardFrame, FeaturedBannerFrame
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_COL_W = 600   # ancho de la columna principal (banner, descripción y grilla)
 
 
 def _set_font(widget, pt: int, bold: bool = False, italic: bool = False):
@@ -57,34 +58,43 @@ def _theme_pixmap(names: list[str], size: int = 18) -> QPixmap | None:
 
 
 class _InfoCard(CardFrame):
-    def __init__(self, icon_names, label, value_html, parent=None):
-        super().__init__(parent)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(10)
+    """Tarjeta etiqueta/valor: icono SVG monocromo centrado en vertical,
+    alto fijo para que las cuatro tarjetas de la grilla queden alineadas."""
 
-        px = _theme_pixmap(icon_names, 20)
+    HEIGHT = 76
+
+    def __init__(self, icon_name, label, value_html, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.HEIGHT)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 0, 18, 0)
+        lay.setSpacing(14)
+
+        muted = QGuiApplication.palette().color(QPalette.PlaceholderText).name()
         icon_lbl = QLabel()
-        icon_lbl.setFixedSize(20, 20)
-        icon_lbl.setAlignment(Qt.AlignTop)
-        if px:
-            icon_lbl.setPixmap(px)
-        lay.addWidget(icon_lbl)
+        icon_lbl.setFixedSize(26, 26)
+        icon_lbl.setAlignment(Qt.AlignCenter)
+        icon_lbl.setPixmap(svg_pixmap(icon_name, 22, muted,
+                                      QGuiApplication.primaryScreen().devicePixelRatio()
+                                      if QGuiApplication.primaryScreen() else 1.0))
+        lay.addWidget(icon_lbl, 0, Qt.AlignVCenter)
 
         text_col = QVBoxLayout()
-        text_col.setSpacing(2)
+        text_col.setSpacing(3)
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.addStretch(1)
 
         lbl = QLabel(label)
         lbl.setObjectName("sectionSub")
-        _set_font(lbl, 9)
+        _set_font(lbl, 10)
         text_col.addWidget(lbl)
 
         val = QLabel(value_html)
         val.setTextFormat(Qt.RichText)
         val.setOpenExternalLinks(True)
-        val.setWordWrap(True)
-        _set_font(val, 10, bold=True)
+        _set_font(val, 12, bold=True)
         text_col.addWidget(val)
+        text_col.addStretch(1)
 
         lay.addLayout(text_col, 1)
 
@@ -94,12 +104,13 @@ class _YelenaGreeting(QWidget):
 
     _ART_WIDTH = 230
     _ART_HEIGHT = 330
+    _GAP = 40   # separación con la columna principal (parte del propio widget)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(self._ART_WIDTH)
+        self.setFixedWidth(self._ART_WIDTH + self._GAP)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(0, 0, self._GAP, 0)
         lay.setSpacing(0)
 
         self._image = QLabel()
@@ -147,101 +158,99 @@ class AboutPage(QWidget):
         self.setObjectName("aboutPage")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(24, 24, 24, 24)
 
+        # Fila [estirar | arte secreto | columna | estirar]. Sin espaciado propio:
+        # con el arte oculto, la columna queda exactamente centrada.
         outer = QHBoxLayout()
-        outer.setSpacing(24)
-        outer.addStretch()
+        outer.setSpacing(0)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addStretch(1)
 
         self._yelena = _YelenaGreeting()
         self._yelena_unlocked = False
         self._yelena_animation = None
         self._yelena.hide()
-        outer.addWidget(self._yelena, alignment=Qt.AlignVCenter)
+        outer.addWidget(self._yelena, 0, Qt.AlignVCenter)
 
-        col = QVBoxLayout()
+        col_w = QWidget()
+        col_w.setFixedWidth(_COL_W)
+        col = QVBoxLayout(col_w)
+        col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(16)
 
         # ─── Banner de encabezado (ícono grande + nombre + versión) ───
         banner = FeaturedBannerFrame()
-        banner.setFixedWidth(520)
         banner_v = QVBoxLayout(banner)
-        banner_v.setContentsMargins(32, 28, 32, 28)
-        banner_v.setSpacing(6)
-        banner_v.setAlignment(Qt.AlignCenter)
+        banner_v.setContentsMargins(32, 36, 32, 32)
+        banner_v.setSpacing(10)
 
         icon_lbl = _ClickableLogo()
         icon_lbl.setAlignment(Qt.AlignCenter)
-        icon_lbl.setFixedSize(72, 72)
+        icon_lbl.setFixedSize(88, 88)
         icon_lbl.setCursor(Qt.PointingHandCursor)
         icon_lbl.setToolTip(tr("about_logo_easter_egg_hint"))
         self._logo_clicks = 0
         icon_lbl.clicked.connect(self._on_logo_clicked)
-        px = _load_app_icon(size=72)
+        px = _load_app_icon(size=88)
         if px:
             icon_lbl.setPixmap(px)
-        banner_v.addWidget(icon_lbl)
+        banner_v.addWidget(icon_lbl, 0, Qt.AlignHCenter)
+        banner_v.addSpacing(4)
 
         name_lbl = QLabel(tr("about_title"))
         name_lbl.setObjectName("detailName")
         name_lbl.setAlignment(Qt.AlignCenter)
-        _set_font(name_lbl, 23, bold=True)
+        name_lbl.setWordWrap(True)
+        _set_font(name_lbl, 22, bold=True)
         banner_v.addWidget(name_lbl)
 
         ver_lbl = QLabel(f"{tr('about_version')} {QCoreApplication.applicationVersion()}")
         ver_lbl.setObjectName("detailVersion")
         ver_lbl.setAlignment(Qt.AlignCenter)
-        _set_font(ver_lbl, 10, italic=True)
+        _set_font(ver_lbl, 11, italic=True)
         banner_v.addWidget(ver_lbl)
 
         col.addWidget(banner)
 
         # ─── Descripción ───
         desc_card = CardFrame()
-        desc_card.setFixedWidth(520)
         desc_v = QVBoxLayout(desc_card)
-        desc_v.setContentsMargins(24, 18, 24, 18)
+        desc_v.setContentsMargins(28, 20, 28, 20)
         desc = QLabel(tr("about_description"))
         desc.setObjectName("detailDesc")
         desc.setWordWrap(True)
         desc.setAlignment(Qt.AlignCenter)
+        _set_font(desc, 11)
         desc_v.addWidget(desc)
         col.addWidget(desc_card)
 
-        # ─── Grilla de información: licencia, copyleft, autores, web ───
+        # ─── Grilla de información: licencia, Qt, autores, web ───
         grid = QGridLayout()
-        grid.setSpacing(12)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(16)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
 
         grid.addWidget(_InfoCard(
-            ["text-x-script", "text-plain", "dialog-information"],
-            tr("about_license_label"), tr("about_license_value"),
+            "about_license", tr("about_license_label"), tr("about_license_value"),
         ), 0, 0)
-
         grid.addWidget(_InfoCard(
-            ["applications-system", "preferences-system", "dialog-information"],
-            tr("about_qt_label"),
+            "about_code", tr("about_qt_label"),
             f"Qt {qVersion()} / PySide {_pyside_version}",
         ), 0, 1)
-
         grid.addWidget(_InfoCard(
-            ["system-users", "user-identity", "im-user"],
-            tr("about_authors_label"), tr("about_authors_value"),
+            "about_users", tr("about_authors_label"), tr("about_authors_value"),
         ), 1, 0)
-
         grid.addWidget(_InfoCard(
-            ["applications-internet", "web-browser", "accessories-text-editor"],
-            tr("about_source_label"),
+            "about_globe", tr("about_source_label"),
             f'<a href="https://cuerdos.es">{tr("about_source")}</a>',
         ), 1, 1)
-
-        grid_wrap = QWidget()
-        grid_wrap.setFixedWidth(520)
-        grid_wrap.setLayout(grid)
-        col.addWidget(grid_wrap)
+        col.addLayout(grid)
 
         # ─── Pie: leyenda copyleft corta, centrada y discreta ───
+        col.addSpacing(4)
         footer_row = QHBoxLayout()
         footer_row.setSpacing(6)
         footer_row.addStretch()
@@ -249,21 +258,22 @@ class AboutPage(QWidget):
         mark.setPixmap(svg_pixmap(
             "copyleft", 14,
             QGuiApplication.palette().color(QPalette.PlaceholderText).name()))
-        footer_row.addWidget(mark)
+        footer_row.addWidget(mark, 0, Qt.AlignVCenter)
         footer = QLabel(tr("about_footer"))
         footer.setObjectName("sectionSub")
+        footer.setWordWrap(False)
         footer.setAlignment(Qt.AlignCenter)
         _set_font(footer, 9)
-        footer_row.addWidget(footer)
+        footer_row.addWidget(footer, 0, Qt.AlignVCenter)
         footer_row.addStretch()
         col.addLayout(footer_row)
 
-        outer.addLayout(col)
-        outer.addStretch()
+        outer.addWidget(col_w, 0, Qt.AlignVCenter)
+        outer.addStretch(1)
 
-        root.addStretch()
+        root.addStretch(1)
         root.addLayout(outer)
-        root.addStretch()
+        root.addStretch(1)
 
     def _on_logo_clicked(self) -> None:
         if self._yelena_unlocked or self._logo_clicks >= 3:
