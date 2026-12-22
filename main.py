@@ -161,11 +161,15 @@ def main():
 
     # Debe coincidir con el nombre del .desktop para que el compositor
     QCoreApplication.setApplicationName("yl-soft")
-    QCoreApplication.setApplicationVersion("1.3.2")
+    QCoreApplication.setApplicationVersion("1.4")
     QCoreApplication.setOrganizationName("CuerdOS")
 
     app = QApplication(sys.argv)
     app.setApplicationDisplayName(tr("app_name"))
+
+    # Botones estándar de Qt (Sí/No/Aceptar/Siguiente…) en el idioma activo.
+    from ui import dialog_i18n
+    dialog_i18n.install(app)
 
     # Tema de iconos: en KDE/GNOME con XDG_CURRENT_DESKTOP bien configurado
     from PySide6.QtGui import QGuiApplication, QIcon

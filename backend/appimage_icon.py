@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -61,10 +62,45 @@ def _find_icon_file(root: Path, icon_name: Optional[str]) -> Optional[Path]:
     return None
 
 
+def _extract(appimage_path: str, tmp: str, patterns: tuple[str, ...],
+             deadline: float) -> None:
+    """Extrae solo los archivos que coinciden con `patterns` (best-effort).
+
+    `--appimage-extract <patrón>` evita descomprimir todo el squashfs: en un
+    AppImage grande (p. ej. ONLYOFFICE) son KB en vez de GB y no llena /tmp.
+    """
+    for pattern in patterns:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            subprocess.run(
+                [appimage_path, "--appimage-extract", pattern],
+                cwd=tmp, capture_output=True, timeout=remaining, check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            return
+        except Exception:
+            return
+
+
+def _inside(root: Path, target: Path) -> bool:
+    try:
+        target.relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def extract_icon(appimage_path: str, timeout: int = 20) -> Optional[str]:
     """Extrae (best-effort) el ícono embebido de un AppImage y lo deja
     cacheado en disco. Devuelve la ruta al ícono cacheado o None si no
-    se pudo detectar/extraer nada (nunca lanza excepciones)."""
+    se pudo detectar/extraer nada (nunca lanza excepciones).
+
+    Extrae en dos pasadas con patrón (metadatos y luego solo el ícono
+    declarado) en lugar de descomprimir el AppImage completo.
+    """
     if not appimage_path or not os.path.isfile(appimage_path):
         return None
 
@@ -74,21 +110,28 @@ def extract_icon(appimage_path: str, timeout: int = 20) -> Optional[str]:
     except OSError:
         pass
 
+    deadline = time.monotonic() + timeout
     try:
         with tempfile.TemporaryDirectory(prefix="yl-appimage-icon-") as tmp:
-            try:
-                subprocess.run(
-                    [appimage_path, "--appimage-extract"],
-                    cwd=tmp, capture_output=True, timeout=timeout, check=False,
-                )
-            except Exception:
-                return None
-
             root = Path(tmp) / "squashfs-root"
+
+            # Pasada 1: .desktop e ícono por defecto.
+            _extract(appimage_path, tmp, (".DirIcon", "*.desktop"), deadline)
             if not root.is_dir():
                 return None
-
             icon_name = _find_desktop_icon_name(root)
+
+            # Pasada 2: solo el ícono que declara el .desktop.
+            if icon_name and not Path(icon_name).is_absolute():
+                stem = Path(icon_name).stem if Path(icon_name).suffix in (
+                    ".png", ".svg", ".xpm") else icon_name
+                _extract(appimage_path, tmp, (
+                    f"{stem}.png", f"{stem}.svg", f"{stem}.xpm",
+                    f"usr/share/icons/*/{stem}.png",
+                    f"usr/share/icons/*/{stem}.svg",
+                ), deadline)
+                icon_name = stem
+
             icon_file = _find_icon_file(root, icon_name)
             if not icon_file:
                 return None
@@ -97,6 +140,8 @@ def extract_icon(appimage_path: str, timeout: int = 20) -> Optional[str]:
                 real = icon_file.resolve()
             except OSError:
                 real = icon_file
+            if not _inside(root, real):  # symlink que apunta fuera del AppImage
+                return None
 
             _CACHE_DIR.mkdir(parents=True, exist_ok=True)
             dest = _CACHE_DIR / f"{Path(appimage_path).stem}{real.suffix or '.png'}"

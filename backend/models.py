@@ -96,6 +96,10 @@ class Package:
     # Ruta a un archivo local usado como origen de instalación/actualización
     # (ej. un .AppImage elegido por el usuario). Vacío si no aplica.
     source_path: str = ""
+    # AppImage local: ruta del .desktop que creó FPM y metadatos extra
+    # (formatos/MimeType, palabras clave…) a aplicar tras instalar/actualizar.
+    desktop_path: str = ""
+    desktop_meta: dict = field(default_factory=dict)
     # Repositorio XBPS de procedencia (current, nonfree, multilib, CuerDOS...).
     repository: str = ""
     # Información opcional para la ficha detallada del paquete.

@@ -408,8 +408,14 @@ class TaskManager(QObject):
                     print(f"[task_manager] updates_db sync error: {_e}")
 
                 # Avisar al applet para que reprograme su re-chequeo
-                # (ver _notify_applet_update_done arriba).
-                _notify_applet_update_done()
+                # (ver _notify_applet_update_done arriba). Solo tras una
+                # ACTUALIZACIÓN: instalar o eliminar un paquete no genera
+                # actualizaciones nuevas (updates_db.remove_applied ya
+                # descuenta lo aplicado) y la comprobación completa que
+                # dispara el applet sincroniza repos y bloquea la UI cada
+                # vez que se quita un paquete.
+                if task.task_type == TaskType.UPDATE:
+                    _notify_applet_update_done()
 
             # Tras un REFRESH exitoso → sincronización adicional si hiciera falta
             if success and task.task_type == TaskType.REFRESH:

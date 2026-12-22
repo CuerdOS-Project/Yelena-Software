@@ -1,32 +1,35 @@
 # Yelena Software — Gestor de tareas
 #
-# Tabla operativa compacta: una fila por tarea con
-#   [estado] PAQUETE | operación | origen | hora | duración | [Log v] [↻] [X]
+# Lista operativa compacta: una fila por tarea con icono de la app, nombre,
+# acción, hora y duración, icono de la fuente, estado (punto + texto) y los
+# botones reintentar, quitar y expandir. Todos los iconos son SVG.
 # El log de la terminal se despliega en línea, justo debajo de su fila.
 # Barra superior única: búsqueda, filtro, contadores y "Limpiar".
 #
+# Criterio visual: sobrio y escaneable. Como mucho un acento de color por
+# fila (el punto de estado); botones fantasma sin relleno ni borde que solo
+# se tiñen al pasar el cursor; la fuente se muestra con su icono SVG.
 # Los colores salen de la paleta activa; solo los acentos semánticos
 # (verde/rojo/ámbar) están fijados y se ajustan al brillo del tema.
 
 from __future__ import annotations
 
+import html
 import random
 import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSize, QEvent
+from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSize, QEvent, QRect, QRectF
 from PySide6.QtGui import (
-    QColor, QPalette, QPainter,
+    QColor, QPalette, QPainter, QPen, QFont, QIcon,
     QTextCharFormat, QSyntaxHighlighter, QGuiApplication, QCursor, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame,
     QLineEdit, QPlainTextEdit, QPushButton, QStackedWidget, QFileDialog,
-    QMessageBox, QToolTip, QSizePolicy,
+    QMessageBox, QToolTip, QSizePolicy, QStackedLayout,
 )
-
-import html
 
 from core.i18n import tr
 from core.svg_icons import svg_data_uri
@@ -34,12 +37,12 @@ from backend.models import Task, TaskState, TaskType
 from backend.op_gate import op_gate
 from backend.task_manager import TaskManager
 from .native_widgets import (
-    AlertBanner, NativeProgressBar, CardFrame, BadgeLabel, SegmentedControl,
-    MultilineElideLabel, GhostRemoveButton, symbolic_icon, _mix,
+    AlertBanner, NativeProgressBar, CardFrame, SegmentedControl,
+    MultilineElideLabel, symbolic_icon, _mix,
 )
 from .chibi_widget import ChibiPlaceholder
 from .icon_widget import AppIconWidget
-from .theme import mark_terminal, scaled_font
+from .theme import mark_terminal, scaled_font, semantic_color, set_text_color
 
 _ACTIVE   = (TaskState.PENDING, TaskState.RUNNING)
 _FINISHED = (TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED)
@@ -71,13 +74,13 @@ _TYPE_KEYS = {
     TaskType.LOCAL_REINSTALL: "task_type_local_reinstall",
 }
 
-# Tipo de insignia (color) y clave de traducción por estado
-_STATE_BADGE = {
-    TaskState.PENDING:   ("task_pending",   "task_pending"),
-    TaskState.RUNNING:   ("task_running",   "task_running"),
-    TaskState.DONE:      ("task_done",      "task_done"),
-    TaskState.FAILED:    ("task_failed",    "task_failed"),
-    TaskState.CANCELLED: ("task_cancelled", "task_cancelled"),
+# Clave de traducción por estado (el color lo pone _state_color)
+_STATE_KEY = {
+    TaskState.PENDING:   "task_pending",
+    TaskState.RUNNING:   "task_running",
+    TaskState.DONE:      "task_done",
+    TaskState.FAILED:    "task_failed",
+    TaskState.CANCELLED: "task_cancelled",
 }
 
 
@@ -95,7 +98,7 @@ def _state_color(state: TaskState, pal: QPalette) -> QColor:
         return pal.color(QPalette.Highlight)
     dark = _is_dark(pal)
     table = {
-        TaskState.DONE:      ("#66E676", "#1B5E20"),
+        TaskState.DONE:      ("#3DBE8B", "#1E7A58"),   # esmeralda/viridian
         TaskState.FAILED:    ("#FF7771", "#B71C1C"),
         TaskState.CANCELLED: ("#FFC247", "#7A4B00"),
         TaskState.PENDING:   ("#B9C0C9", "#50555D"),
@@ -164,88 +167,53 @@ def _refresh_icons(root: QWidget) -> None:
                       bool(b.property("iconOnAccent")))
 
 
-def _flat_button(text: str, tip: str = "", w: int | None = None,
-                 checkable: bool = False, h: int = 32) -> QPushButton:
-    """Botón de texto compacto, sin autoDefault (Enter en el buscador no
-    debe disparar 'Limpiar' ni 'Cancelar' por accidente)."""
-    b = QPushButton(text)
-    b.setAutoDefault(False)
-    b.setDefault(False)
-    b.setCursor(Qt.PointingHandCursor)
-    b.setFocusPolicy(Qt.TabFocus)
-    b.setCheckable(checkable)
-    b.setFixedHeight(h)
-    if tip:
-        b.setToolTip(tip)
-        b.setAccessibleName(tip)
-    if w:
-        b.setFixedWidth(w)
-    return b
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Etiqueta elidida
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _source_icon(pkg):
-    from .pkg_icons import PkgTypeBadge
-    return PkgTypeBadge.for_package(pkg, 26)
+class _MetaLabel(QLabel):
+    """Metadatos en una línea con el mismo aspecto que la versión de las
+    tarjetas de «Instaladas» (objectName `cardAppDesc`: toma el estilo del
+    tema), separados por un punto SVG en lugar de un glifo de texto."""
 
-
-class _ElidedLabel(QLabel):
-    """Etiqueta de una línea que elide con '…' en vez de forzar el ancho
-    mínimo de su contenedor. `muted` la atenúa mezclándola con el fondo."""
-
-    def __init__(self, text: str = "", parent=None, muted: bool = False,
-                 pt: int | None = None, bold: bool = False,
-                 align: Qt.AlignmentFlag = Qt.AlignLeft):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self._full = text
-        self._muted = muted
-        self._align = align
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        if pt or bold:
-            f = self.font()
-            if pt:
-                f.setPointSize(pt)
-            f.setBold(bold)
-            self.setFont(f)
+        self.setObjectName("cardAppDesc")
+        self.setTextFormat(Qt.RichText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._parts: list[str] = []
+
+    def parts(self) -> list[str]:
+        return list(self._parts)
+
+    def set_parts(self, parts) -> None:
+        parts = [x for x in parts if x]
+        if parts != self._parts:
+            self._parts = parts
+            self._render()
+
+    def _render(self) -> None:
+        dot = svg_data_uri(
+            "dot", self.palette().color(QPalette.PlaceholderText).name())
+        sep = f"&nbsp;&nbsp;<img src='{dot}' width='6' height='6'>&nbsp;&nbsp;"
+        self.setText(sep.join(html.escape(x) for x in self._parts))
         self._sync_tip()
 
-    def set_full_text(self, text: str) -> None:
-        if text != self._full:
-            self._full = text
-            self._sync_tip()
-            self.update()
-
-    def full_text(self) -> str:
-        return self._full
-
     def _sync_tip(self) -> None:
-        elided = self.fontMetrics().horizontalAdvance(self._full) > max(0, self.width())
-        self.setToolTip(self._full if elided and self._full else "")
-
-    def sizeHint(self) -> QSize:
-        return QSize(40, self.fontMetrics().height() + 2)
+        need = self.fontMetrics().horizontalAdvance("   ".join(self._parts))
+        self.setToolTip(", ".join(self._parts) if need > self.width() else "")
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(16, self.fontMetrics().height() + 2)
+        return QSize(16, super().minimumSizeHint().height())
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._sync_tip()
 
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        pal = self.palette()
-        col = pal.color(QPalette.WindowText)
-        if self._muted:
-            col = _mix(col, pal.color(QPalette.Window), 0.42)
-        p.setPen(col)
-        p.setFont(self.font())
-        txt = self.fontMetrics().elidedText(self._full, Qt.ElideRight, self.width())
-        p.drawText(self.rect(), int(self._align | Qt.AlignVCenter), txt)
-        p.end()
+    def changeEvent(self, e):
+        if e.type() == QEvent.PaletteChange:
+            self._render()
+        super().changeEvent(e)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -276,18 +244,14 @@ class _OutputHighlighter(QSyntaxHighlighter):
         if dark:
             self._err, self._warn = fmt("#F87171"), fmt("#FBBF24")
             self._ok, self._stage = fmt("#4ADE80"), fmt("#7DD3FC")
-            self._foot = fmt("#8B949E", italic=True)
         else:
             self._err, self._warn = fmt("#B91C1C"), fmt("#92400E")
             self._ok, self._stage = fmt("#15803D"), fmt("#0369A1")
-            self._foot = fmt("#6E7781", italic=True)
         if rehighlight:
             self.rehighlight()
 
     def highlightBlock(self, text: str) -> None:
-        if text.startswith("==="):
-            self.setFormat(0, len(text), self._foot)
-        elif _RE_ERR.search(text):
+        if _RE_ERR.search(text):
             self.setFormat(0, len(text), self._err)
         elif _RE_WARN.search(text):
             self.setFormat(0, len(text), self._warn)
@@ -298,17 +262,203 @@ class _OutputHighlighter(QSyntaxHighlighter):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Tarjeta de tarea (mismo contenedor que una app instalada) + log en línea
+# Controles de la fila: botón fantasma y estado (punto + texto)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _tabular(font: QFont) -> QFont:
+    """Cifras de ancho fijo (OpenType `tnum`) para horas y duraciones, de modo
+    que las filas no «bailen» cuando cambia un dígito."""
+    try:
+        font.setFeature(QFont.Tag("tnum"), 1)
+    except Exception:           # Qt < 6.7 o fuente sin esa característica
+        pass
+    return font
+
+
+def _muted(pal: QPalette, t: float = 0.45) -> QColor:
+    """Color de texto atenuado: el de texto mezclado con el fondo de la tarjeta."""
+    return _mix(pal.color(QPalette.WindowText), pal.color(QPalette.Base), t)
+
+
+class _GhostButton(QPushButton):
+    """Botón plano: sin relleno ni borde en reposo (icono o texto atenuado);
+    al pasar el cursor se tiñe de neutro o, si es destructivo (`danger`), de
+    rojo. `outline=True` añade un contorno fino para acciones con texto
+    (Copiar, Guardar). Se dibuja a mano para no depender del QSS global, que
+    pinta `:checked` con el color de acento."""
+
+    _ICON = 16
+
+    def __init__(self, kind: str = "", text: str = "", tip: str = "", *,
+                 danger: bool = False, outline: bool = False,
+                 checkable: bool = False, parent=None):
+        super().__init__(text, parent)
+        self._kind = kind
+        self._danger = danger
+        self._outline = outline
+        self._hot = False
+        self._kbd_focus = False        # anillo solo si el foco llegó con Tab
+        self._icons: dict[tuple, QIcon] = {}
+        self.setCheckable(checkable)
+        self.setFlat(True)
+        self.setAutoDefault(False)
+        self.setDefault(False)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAttribute(Qt.WA_Hover, True)
+        if tip or text:
+            self.setToolTip(tip)
+            self.setAccessibleName(tip or text)
+        if text:
+            self.setFont(scaled_font(self.font(), 0.92))
+            self.setFixedHeight(26)
+            self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        else:
+            self.setFixedSize(28, 28)
+
+    def set_kind(self, kind: str) -> None:
+        if kind != self._kind:
+            self._kind = kind
+            self.update()
+
+    def event(self, e):
+        t = e.type()
+        if t == QEvent.HoverEnter:
+            self._hot = True
+            self.update()
+        elif t in (QEvent.HoverLeave, QEvent.EnabledChange):
+            self._hot = False
+            self.update()
+        return super().event(e)
+
+    def focusInEvent(self, e):
+        self._kbd_focus = e.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason,
+                                         Qt.ShortcutFocusReason)
+        super().focusInEvent(e)
+
+    def focusOutEvent(self, e):
+        self._kbd_focus = False
+        super().focusOutEvent(e)
+
+    def _icon(self, kind: str, color: QColor, size: int) -> QIcon:
+        key = (kind, color.rgba(), size)
+        ic = self._icons.get(key)
+        if ic is None:
+            ic = self._icons[key] = symbolic_icon(kind, color=color, size=size)
+        return ic
+
+    def sizeHint(self) -> QSize:
+        text = self.text()
+        if not text:
+            return QSize(28, 28)
+        fm = self.fontMetrics()
+        icon_w = (14 + 6) if self._kind else 0
+        return QSize(10 + icon_w + fm.horizontalAdvance(text) + 10, 26)
+
+    def paintEvent(self, _e):
+        pal = self.palette()
+        fg, base = pal.color(QPalette.WindowText), pal.color(QPalette.Base)
+        enabled = self.isEnabled()
+        hot = enabled and (self._hot or self.isDown())
+        tint = semantic_color("error", self) if self._danger else fg
+        if not enabled:
+            col = _mix(fg, base, 0.72)
+        elif hot:
+            col = tint
+        else:
+            col = _mix(fg, base, 0.40)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if hot:
+            wash = QColor(tint)
+            wash.setAlpha(46 if self.isDown() else 26)
+            p.setPen(Qt.NoPen)
+            p.setBrush(wash)
+            p.drawRoundedRect(r, 4, 4)
+        if self._outline:
+            edge = _mix(tint, base, 0.55) if hot else _mix(fg, base, 0.80)
+            p.setPen(QPen(edge, 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r, 4, 4)
+        if self.hasFocus() and self._kbd_focus:
+            p.setPen(QPen(pal.color(QPalette.Highlight), 1.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 3, 3)
+
+        text = self.text()
+        if not text:
+            s = self._ICON
+            rect = QRect((self.width() - s) // 2, (self.height() - s) // 2, s, s)
+            self._icon(self._kind, col, s).paint(p, rect)
+        else:
+            fm = self.fontMetrics()
+            icon_w = (14 + 6) if self._kind else 0
+            x = (self.width() - (icon_w + fm.horizontalAdvance(text))) / 2
+            if self._kind:
+                rect = QRect(int(x), (self.height() - 14) // 2, 14, 14)
+                self._icon(self._kind, col, 14).paint(p, rect)
+            p.setPen(col)
+            p.setFont(self.font())
+            p.drawText(QRectF(x + icon_w, 0, fm.horizontalAdvance(text) + 2, self.height()),
+                       int(Qt.AlignLeft | Qt.AlignVCenter), text)
+        p.end()
+
+
+class _StatusIndicator(QWidget):
+    """Estado como punto de color + texto plano (sin píldora rellena).
+    Ancho reservado para el texto más largo: así las columnas de todas las
+    filas quedan alineadas. El texto solo se colorea en «Error»."""
+
+    _DOT = 7
+    _GAP = 7
+
+    def __init__(self, texts, parent=None):
+        super().__init__(parent)
+        self._state = TaskState.PENDING
+        self._text = ""
+        reserve = max((self.fontMetrics().horizontalAdvance(t) for t in texts), default=0)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setFixedSize(self._DOT + self._GAP + reserve + 2, 22)
+
+    def set_state(self, state: TaskState, text: str) -> None:
+        if state != self._state or text != self._text:
+            self._state, self._text = state, text
+            self.update()
+
+    def paintEvent(self, _e):
+        pal = self.palette()
+        dot = _state_color(self._state, pal)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        cy = self.height() / 2
+        p.setPen(Qt.NoPen)
+        p.setBrush(dot)
+        p.drawEllipse(QRectF(0.5, cy - self._DOT / 2, self._DOT, self._DOT))
+        p.setPen(dot if self._state == TaskState.FAILED else _muted(pal, 0.12))
+        x = self._DOT + self._GAP
+        txt = self.fontMetrics().elidedText(self._text, Qt.ElideRight, self.width() - x)
+        p.drawText(QRectF(x, 0, self.width() - x, self.height()),
+                   int(Qt.AlignLeft | Qt.AlignVCenter), txt)
+        p.end()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Fila de tarea (lista limpia: borde de 1 px, radio pequeño, sin sombras)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TaskRow(CardFrame):
-    """Tarjeta: [icono] NOMBRE / tipo · hora (dur)  [fuente][estado][v][acción].
-    Al pulsar [ v ] se expande hacia abajo mostrando la salida del proceso."""
+    """Fila: icono, nombre y metadatos a la izquierda; icono de la fuente, estado
+    y botones (reintentar o cancelar, quitar, expandir) a la derecha.
+    Al expandir muestra la salida del proceso."""
 
     cancel_requested  = Signal(str)
     retry_requested   = Signal(str)
     fix_requested     = Signal(str)
     dismiss_requested = Signal(str)
+
+    _R_INNER = 6        # radio del bloque de log (menor que el 10 de la tarjeta)
 
     def __init__(self, task: Task, parent=None):
         super().__init__(parent)
@@ -316,67 +466,86 @@ class TaskRow(CardFrame):
         self._task = task
         self._shown = 0               # índice ABSOLUTO de log ya volcado en la consola
         self._live_shown = False      # el último bloque de la consola es la línea viva
-        self._last_state = None       # estado para el que están pintados badge/botones
-        self.setObjectName("appCard")
+        self._last_state = None       # estado para el que están pintados estado/botones
+        self._console_qss = ""
+        self.setObjectName("appCard")          # igual que InstalledRow
+        self.setMinimumHeight(56)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 8, 12, 8)  # como InstalledRow
+        root.setSpacing(8)
 
         # ── cabecera ─────────────────────────────────────────────────────────
-        head = QHBoxLayout()
+        self._head = QWidget()
+        head = QHBoxLayout(self._head)
+        head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(12)
         pkg = task.package
         head.addWidget(AppIconWidget(
             pkg.name, icon_name=pkg.icon_name, icon_url=pkg.icon_url,
-            size=44, radius=10, fallback_icon_name=pkg.icon_fallback_name))
+            size=36, radius=9, fallback_icon_name=pkg.icon_fallback_name))
 
         info = QVBoxLayout()
-        info.setSpacing(4)
+        info.setSpacing(1)
         self._name = MultilineElideLabel(pkg.name, max_lines=1)
         self._name.setObjectName("cardAppName")
         info.addWidget(self._name)
-        self._sub = QLabel("")
-        self._sub.setObjectName("cardAppDesc")
+        self._sub = _MetaLabel()
+        self._sub.setFont(_tabular(self._sub.font()))
         info.addWidget(self._sub)
         head.addLayout(info, stretch=1)
 
-        self._src_badge = _source_icon(pkg)
-        head.addWidget(self._src_badge)
-        self._state_badge = BadgeLabel("", "task_pending", show_icon=False)
-        head.addWidget(self._state_badge)
+        # Icono SVG de la fuente de software (sistema, Flatpak, AppImage), el
+        # mismo que muestran las tarjetas de «Instaladas».
+        from .pkg_icons import PkgTypeBadge
+        self._source = PkgTypeBadge.for_package(pkg, 26)
+        head.addWidget(self._source, 0, Qt.AlignVCenter)
+        self._status = _StatusIndicator([tr(k).rstrip("….").strip()
+                                         for k in _STATE_KEY.values()])
+        head.addWidget(self._status, 0, Qt.AlignVCenter)
+        head.addSpacing(4)
 
-        self._toggle = _flat_button("", tr("tasks_show_output"), 34, checkable=True)
-        _set_icon(self._toggle, "chevron_down")
-        self._toggle.toggled.connect(self._on_toggled)
-        head.addWidget(self._toggle)
-
-        self._fix_btn = _flat_button(tr("tasks_fix"), tr("tasks_fix_tip"))
+        self._fix_btn = _GhostButton("", tr("tasks_fix"), tr("tasks_fix_tip"),
+                                     outline=True)
         self._fix_btn.clicked.connect(lambda: self.fix_requested.emit(self.task_id))
         self._fix_btn.setVisible(False)
-        head.addWidget(self._fix_btn)
+        head.addWidget(self._fix_btn, 0, Qt.AlignVCenter)
 
-        self._retry_btn = _flat_button("", tr("tasks_retry"), 34)
-        _set_icon(self._retry_btn, "reload")
+        # Reintentar (tarea terminada) y Cancelar (tarea activa) comparten
+        # hueco, y la papelera lo conserva al ocultarse: así origen y estado
+        # quedan en la misma columna en todas las filas.
+        self._action = QWidget()
+        self._action.setFixedSize(28, 28)
+        slot = QStackedLayout(self._action)
+        slot.setContentsMargins(0, 0, 0, 0)
+        self._retry_btn = _GhostButton("reload", tip=tr("tasks_retry"))
         self._retry_btn.clicked.connect(lambda: self.retry_requested.emit(self.task_id))
-        head.addWidget(self._retry_btn)
-
-        self._cancel_btn = _flat_button("", tr("tasks_cancel"), 34)
-        _set_icon(self._cancel_btn, "cancel")
+        self._cancel_btn = _GhostButton("cancel", tip=tr("tasks_cancel"), danger=True)
         self._cancel_btn.clicked.connect(lambda: self.cancel_requested.emit(self.task_id))
-        head.addWidget(self._cancel_btn)
+        slot.addWidget(self._retry_btn)
+        slot.addWidget(self._cancel_btn)
+        self._slot = slot
+        head.addWidget(self._action, 0, Qt.AlignVCenter)
 
-        self._trash = GhostRemoveButton(tr("tasks_dismiss"))
-        self._trash.setFixedWidth(34)
+        self._trash = _GhostButton("trash", tip=tr("tasks_dismiss"), danger=True)
         self._trash.clicked.connect(lambda: self.dismiss_requested.emit(self.task_id))
-        head.addWidget(self._trash)
-        root.addLayout(head)
+        sp = self._trash.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        self._trash.setSizePolicy(sp)
+        head.addWidget(self._trash, 0, Qt.AlignVCenter)
+
+        self._toggle = _GhostButton("chevron_down", tip=tr("tasks_show_output"),
+                                    checkable=True)
+        self._toggle.toggled.connect(self._on_toggled)
+        head.addWidget(self._toggle, 0, Qt.AlignVCenter)
+        self._head.setCursor(Qt.PointingHandCursor)
+        root.addWidget(self._head)
 
         # ── barra de progreso fina (solo activas) ────────────────────────────
         self._progress = NativeProgressBar()
         self._progress.setRange(0, 100)
-        self._progress.setFixedHeight(4)
+        self._progress.setFixedHeight(3)
         root.addWidget(self._progress)
 
         # ── alerta de error (solo tareas fallidas) ───────────────────────────
@@ -388,34 +557,43 @@ class TaskRow(CardFrame):
         self._log_box = QWidget()
         lb = QVBoxLayout(self._log_box)
         lb.setContentsMargins(0, 2, 0, 0)
-        lb.setSpacing(4)
+        lb.setSpacing(6)
         bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(6)
         self._log_icon = QLabel()
-        self._log_icon.setFixedSize(16, 16)
-        bar.addWidget(self._log_icon)
+        self._log_icon.setFixedSize(14, 14)
+        bar.addWidget(self._log_icon, 0, Qt.AlignVCenter)
         self._log_title = QLabel("")
-        self._log_title.setObjectName("cardAppDesc")
-        bar.addWidget(self._log_title, stretch=1)
-        self._copy_btn = _flat_button("", tr("tasks_copy_output"), 34, h=28)
-        _set_icon(self._copy_btn, "copy")
+        self._log_title.setForegroundRole(QPalette.PlaceholderText)
+        self._log_title.setFont(scaled_font(self._log_title.font(), 0.92))
+        bar.addWidget(self._log_title, 1, Qt.AlignVCenter)
+        self._copy_btn = _GhostButton("copy", tr("tasks_copy_output"), outline=True)
         self._copy_btn.clicked.connect(self._copy)
-        self._save_btn = _flat_button("", tr("tasks_save_output"), 34, h=28)
-        _set_icon(self._save_btn, "save")
+        self._save_btn = _GhostButton(
+            "save", tr("tasks_save_output").rstrip("….").strip(), outline=True)
         self._save_btn.clicked.connect(self._save)
-        bar.addWidget(self._copy_btn)
-        bar.addWidget(self._save_btn)
+        bar.addWidget(self._copy_btn, 0, Qt.AlignVCenter)
+        bar.addWidget(self._save_btn, 0, Qt.AlignVCenter)
         lb.addLayout(bar)
 
         self._console = QPlainTextEdit()
+        self._console.setObjectName("taskConsole")
         self._console.setReadOnly(True)
         self._console.setLineWrapMode(QPlainTextEdit.NoWrap)
         self._console.setMaximumBlockCount(_MAX_LINES + 2)
         mark_terminal(self._console)
         self._console.setUndoRedoEnabled(False)
-        self._console.setFixedHeight(190)
+        self._console.setFixedHeight(180)
         self._hl = _OutputHighlighter(self._console.document(), _is_dark(self.palette()))
         lb.addWidget(self._console)
+
+        # Pie de estado: fuera del bloque de comandos y atenuado.
+        self._footer_lbl = QLabel("")
+        self._footer_lbl.setFont(scaled_font(self._footer_lbl.font(), 0.92))
+        self._footer_lbl.setContentsMargins(2, 0, 0, 0)
+        self._footer_lbl.setVisible(False)
+        lb.addWidget(self._footer_lbl)
         root.addWidget(self._log_box)
         self._log_box.setVisible(False)
 
@@ -441,24 +619,24 @@ class TaskRow(CardFrame):
         t = self._task
         st = t.state
         active = st in _ACTIVE
-        # Insignia y botones solo cambian con el estado: no tocarlos en cada
+        # Estado y botones solo cambian con el estado: no tocarlos en cada
         # línea de salida (cada setText/setVisible provoca relayout).
         if st != self._last_state:
             self._last_state = st
-            badge_type, key = _STATE_BADGE[st]
-            self._state_badge.set_badge_type(badge_type)
-            self._state_badge.setText(tr(key).rstrip("….").strip())
-            self._cancel_btn.setVisible(active)
-            self._retry_btn.setVisible(st in _FINISHED)
+            self._status.set_state(st, tr(_STATE_KEY[st]).rstrip("….").strip())
+            self._slot.setCurrentWidget(self._cancel_btn if active else self._retry_btn)
             self._refresh_alert()
             is_rm = t.task_type == TaskType.REMOVE
-            self._fix_btn.setText(tr("tasks_fix_remove" if is_rm else "tasks_fix"))
+            self._fix_btn.setText(
+                tr("tasks_fix_remove" if is_rm else "tasks_fix"))
             self._fix_btn.setToolTip(
                 tr("tasks_fix_remove_tip" if is_rm else "tasks_fix_tip"))
+            self._fix_btn.setFixedWidth(self._fix_btn.sizeHint().width())
             self._fix_btn.setVisible(
                 st == TaskState.FAILED and bool(self.fix_packages()))
             self._trash.setVisible(st in _FINISHED)
             self._name.setToolTip(t.package.id)
+            self._update_footer()
 
         self._progress.setVisible(active)
         if active and t.progress_indeterminate:
@@ -501,8 +679,10 @@ class TaskRow(CardFrame):
         return shlib_conflict_packages(text)
 
     def refresh_sub(self) -> None:
+        """Acción, hora (duración) y estado, atenuado y con cifras tabulares;
+        el separador es un punto SVG."""
         t = self._task
-        parts = [f"{_type_label(t.task_type)}"]
+        parts = [_type_label(t.task_type)]
         clock = _fmt_clock(t.started_at or t.created_at)
         d = _task_duration(t)
         if d is not None:
@@ -515,11 +695,7 @@ class TaskRow(CardFrame):
         elif t.state == TaskState.PENDING:
             key = "task_waiting_update" if op_gate.updates_active else "task_queued_sub"
             parts.append(tr(key))
-        dot = svg_data_uri(
-            "dot", self._sub.palette().color(QPalette.PlaceholderText).name())
-        sep = f"&nbsp;&nbsp;<img src='{dot}' width='6' height='6'>&nbsp;&nbsp;"
-        self._sub.setTextFormat(Qt.RichText)
-        self._sub.setText(sep.join(html.escape(x) for x in parts))
+        self._sub.set_parts(parts)
 
     def on_progress(self) -> None:
         self.refresh()
@@ -548,13 +724,26 @@ class TaskRow(CardFrame):
             self._hl_dark = dark
             self._hl.set_dark(dark)
         _refresh_icons(self)
-        pm = symbolic_icon("terminal", color=pal.color(QPalette.WindowText),
-                           size=16).pixmap(QSize(16, 16))
+        # Bloque de terminal: más oscuro que la fila, borde casi invisible y
+        # radio menor que el de la fila para que no parezca «caja dentro de caja».
+        base, fg = pal.color(QPalette.Base), pal.color(QPalette.WindowText)
+        bg = _mix(base, QColor(0, 0, 0), 0.34) if dark else _mix(base, fg, 0.045)
+        qss = (f"QPlainTextEdit#taskConsole {{ background: {bg.name()};"
+               f" color: {_mix(fg, bg, 0.10).name()};"
+               f" border: 1px solid {_mix(fg, bg, 0.90).name()};"
+               f" border-radius: {self._R_INNER}px; padding: 6px 8px; }}")
+        if qss != self._console_qss:       # evita bucles entre PaletteChange y la hoja de estilo
+            self._console_qss = qss
+            self._console.setStyleSheet(qss)
+        pm = symbolic_icon("terminal", color=_muted(pal, 0.40),
+                           size=14).pixmap(QSize(14, 14))
         self._log_icon.setPixmap(pm)
+        self._update_footer()
+        self.update()
 
     # ── despliegue ───────────────────────────────────────────────────────────
     def _on_toggled(self, on: bool) -> None:
-        _set_icon(self._toggle, "chevron_up" if on else "chevron_down")
+        self._toggle.set_kind("chevron_up" if on else "chevron_down")
         self._log_box.setVisible(on)
         if on:
             self._reload_output()
@@ -568,7 +757,7 @@ class TaskRow(CardFrame):
         from PySide6.QtWidgets import QAbstractButton
         if (e.button() == Qt.LeftButton
                 and not isinstance(self.childAt(e.position().toPoint()), QAbstractButton)
-                and e.position().y() < 56):
+                and e.position().y() <= self._head.geometry().bottom() + 1):
             self._toggle.toggle()
             return
         super().mousePressEvent(e)
@@ -586,6 +775,20 @@ class TaskRow(CardFrame):
         }[t.state]
         return tr(key, t=_fmt_duration(d) if d is not None else "—")
 
+    def _update_footer(self) -> None:
+        """Pie de estado («Finalizada correctamente en 6s») bajo el bloque de
+        comandos y atenuado."""
+        text = self._footer().strip()
+        self._footer_lbl.setVisible(bool(text))
+        if not text:
+            return
+        pal = self.palette()
+        col = _muted(pal, 0.40)
+        if self._task.state == TaskState.FAILED:
+            col = _mix(_state_color(TaskState.FAILED, pal), pal.color(QPalette.Base), 0.20)
+        set_text_color(self._footer_lbl, col)
+        self._footer_lbl.setText(text)
+
     def _reload_output(self) -> None:
         t = self._task
         new, total, live = t.read_log(0)
@@ -599,11 +802,9 @@ class TaskRow(CardFrame):
                 lines = [t.error_message.strip()]
             elif t.state == TaskState.PENDING:
                 lines = [tr("tasks_output_queued")]
-        footer = self._footer()
-        self._live_shown = bool(live_text) and not footer
+        self._live_shown = bool(live_text) and t.state not in _FINISHED
         self._live_last = live_text if self._live_shown else ""
-        if footer:
-            lines += ["", footer]
+        self._update_footer()
         self._console.setPlainText("\n".join(lines))
         sb = self._console.verticalScrollBar()
         sb.setValue(sb.maximum())
@@ -649,8 +850,9 @@ class TaskRow(CardFrame):
     _live_last = ""
 
     def _update_counter(self, has_live: bool = False) -> None:
-        self._log_title.setText(tr("tasks_output") + " ("
-                                + tr("tasks_output_lines", n=self._shown + (1 if has_live else 0)) + "):")
+        n = self._shown + (1 if has_live else 0)
+        self._log_title.setText(
+            f"{tr('tasks_output')} ({tr('tasks_output_lines', n=n)})")
         has = self._console.document().characterCount() > 1
         self._copy_btn.setEnabled(has)
         self._save_btn.setEnabled(has)
@@ -755,7 +957,7 @@ class TasksPage(QWidget):
         self._list = QWidget()
         self._list_layout = QVBoxLayout(self._list)
         self._list_layout.setContentsMargins(0, 0, 0, 0)
-        self._list_layout.setSpacing(8)
+        self._list_layout.setSpacing(6)
         self._list_layout.addStretch(1)
 
         wrap = QWidget()

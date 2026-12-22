@@ -14,11 +14,11 @@ from PySide6.QtCore import (
     QPropertyAnimation, QRectF, QSize, Qt, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QKeyEvent, QPainter, QPalette, QPen, QPixmap,
+    QColor, QFont, QIcon, QKeyEvent, QPainter, QPalette, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
-    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from core.i18n import tr

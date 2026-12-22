@@ -13,7 +13,7 @@ from typing import Iterator, List, Optional
 
 from core.i18n import tr
 from .models import Package, PackageSource, PackageStatus, Task, TaskState, TaskType
-from . import am_self, priv_broker
+from . import am_self, priv_broker, appimage_desktop
 from .process_stream import stream_process
 
 _ICON_LINE_RE = re.compile(r"^Icon=(.+)$", re.MULTILINE)
@@ -85,7 +85,12 @@ def _format_bytes(value: int) -> str:
 @contextmanager
 def _task_process_environment(is_am_package: bool):
     if not is_am_package:
-        yield None
+        # AppImage local: sin pkexec, pero se piden eventos de progreso a FPM
+        # (bytes copiados) para no mostrar una barra indeterminada en archivos grandes.
+        env = os.environ.copy()
+        env.setdefault("TERM", "xterm-256color")
+        env["FPM_AIMG_EVENTS"] = "1"
+        yield env
         return
     with _pkexec_sudo_environment() as env:
         process_env = env if env is not None else os.environ.copy()
@@ -170,6 +175,7 @@ def _parse_plain(output: str) -> List[Package]:
                 appstream_id=name,
                 pkgname=name,
                 source_path=appimage_path,
+                desktop_path=desktop_path,
                 repository="FPM-local",
             ))
         elif len(parts) >= 4 and parts[3].strip() == _AM_REPOSITORY:
@@ -457,6 +463,32 @@ def _task_command(binary: str, task: Task) -> Optional[list[str]]:
     return []
 
 
+def local_desktop_path(package: Package) -> str:
+    """Ruta del .desktop de un AppImage local (la guardada o, si falta,
+    la que FPM reporta ahora, p.ej. justo después de instalar)."""
+    if package.desktop_path and Path(package.desktop_path).is_file():
+        return package.desktop_path
+    wanted = package.pkgname or package.name
+    for installed in list_installed():
+        if installed.repository == "FPM-local" and installed.name == wanted:
+            return installed.desktop_path
+    return ""
+
+
+def apply_local_metadata(package: Package, meta: Optional[dict] = None) -> tuple[bool, str]:
+    """Escribe formatos/categorías/etc. en el .desktop del AppImage local."""
+    meta = package.desktop_meta if meta is None else meta
+    if not meta:
+        return True, ""
+    desktop = local_desktop_path(package)
+    if not desktop:
+        return False, tr("wiz_edit_no_desktop")
+    ok, message = appimage_desktop.apply_meta(desktop, meta)
+    if ok:
+        package.desktop_path = desktop
+    return ok, message
+
+
 _CHOICE_OPTION_RE = re.compile(r"^\s*(\d+)\.\s+(.+)$")
 
 
@@ -610,6 +642,12 @@ def run_task(task: Task) -> Iterator[tuple[int, str]]:
         task.progress_indeterminate = False
         yield (100, tr("appimage_task_done"))
         task.state = TaskState.DONE
+        if (not is_am_package and task.package.desktop_meta
+                and task.task_type in (TaskType.INSTALL, TaskType.UPDATE)):
+            ok, message = apply_local_metadata(task.package)
+            if not ok:
+                # No es fatal: la app quedó instalada, solo faltan los extras.
+                _record_output(task, f"{tr('wiz_meta_apply_failed')} {message}".strip())
         try:
             from core import search_cache
             search_cache.invalidate("appimage:am-FUSION")

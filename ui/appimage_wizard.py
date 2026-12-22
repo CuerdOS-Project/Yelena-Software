@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import html
 import os
 import re
 from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, QThread, Signal
-from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtGui import (
+    QPixmap, QIcon,
+)
 from PySide6.QtWidgets import (
     QWidget, QWizard, QWizardPage, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLabel, QLineEdit, QComboBox, QPushButton, QFileDialog,
+    QLabel, QLineEdit, QComboBox, QPushButton, QFileDialog, QCheckBox,
+    QListWidget, QListWidgetItem,
     QDialog, QGridLayout, QScrollArea, QToolButton, QFrame, QMessageBox,
 )
 
 from core.i18n import tr
+from backend import appimage_desktop, appimage_profiles
+
 
 CATEGORIES = [
     "AudioVideo", "Audio", "Video", "Development", "Education", "Game",
@@ -141,6 +147,18 @@ def _guess_name(path: str) -> str:
     return base.replace("_", " ").replace("-", " ").strip().title()
 
 
+def _is_appimage_path(path: str) -> bool:
+    return path.lower().endswith(".appimage")
+
+
+def _urls_to_appimages(mime) -> list[str]:
+    if mime is None or not mime.hasUrls():
+        return []
+    return [u.toLocalFile() for u in mime.urls()
+            if u.isLocalFile() and _is_appimage_path(u.toLocalFile())]
+
+
+
 # Página 1 — elegir el archivo .AppImage
 
 class _FilePage(QWizardPage):
@@ -152,11 +170,12 @@ class _FilePage(QWizardPage):
         self.path = ""
 
         lay = QVBoxLayout(self)
-        lay.setSpacing(12)
+        lay.setSpacing(10)
 
         row = QHBoxLayout()
         self._path_lbl = QLabel(tr("wiz_no_file"))
         self._path_lbl.setWordWrap(True)
+        self._path_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         row.addWidget(self._path_lbl, 1)
 
         browse_btn = QPushButton(tr("wiz_browse"))
@@ -167,7 +186,15 @@ class _FilePage(QWizardPage):
         self._size_lbl = QLabel("")
         self._size_lbl.setObjectName("sectionSub")
         lay.addWidget(self._size_lbl)
+
+        hint = QLabel(tr("wiz_drop_hint"))
+        hint.setObjectName("sectionSub")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
         lay.addStretch()
+
+    def set_edit_mode(self) -> None:
+        self.setSubTitle(tr("wiz_file_subtitle_edit"))
 
     def _browse(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -222,6 +249,12 @@ class _DetailsPage(QWizardPage):
         wiz = self.wizard()
         if isinstance(wiz, AppImageInstallWizard) and not self._name.text():
             self._name.setText(wiz.data.get("name", ""))
+        if isinstance(wiz, AppImageInstallWizard) and not self._desc.text():
+            self._desc.setText(wiz.data.get("description", ""))
+        if isinstance(wiz, AppImageInstallWizard) and wiz.data.get("edit"):
+            # El nombre identifica al AppImage en FPM: no se renombra al editar.
+            self._name.setEnabled(False)
+            self._name.setToolTip(tr("wiz_name_locked"))
 
     def isComplete(self) -> bool:
         return bool(self._name.text().strip())
@@ -401,6 +434,7 @@ class _CategoryIconPage(QWizardPage):
         self.setSubTitle(tr("wiz_category_subtitle"))
 
         self._auto_tried = False
+        self._seeded = False
         self._icon_thread: _IconExtractThread | None = None
 
         form = QFormLayout(self)
@@ -436,6 +470,13 @@ class _CategoryIconPage(QWizardPage):
         if not isinstance(wiz, AppImageInstallWizard):
             return
         path = wiz.data.get("path", "")
+        if not self._seeded:
+            # Valores previos (modo edición) o los del asistente.
+            self._seeded = True
+            self._category.setCurrentText(wiz.data.get("category", "Utility"))
+            icon = wiz.data.get("icon", "")
+            if icon and icon != "application-x-executable":
+                self._icon.setText(icon)
         self._update_preview(self._icon.text().strip() or "application-x-executable")
 
         # Intento automático: solo una vez por asistente y solo si el
@@ -490,7 +531,132 @@ class _CategoryIconPage(QWizardPage):
         return True
 
 
-# Página 4 — resumen y confirmación
+# Página 4 — formatos y compatibilidad (según la categoría)
+
+class _FormatsPage(QWizardPage):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setTitle(tr("wiz_formats_title"))
+        self.setSubTitle(tr("wiz_formats_subtitle"))
+
+        self._seeded_for: str | None = None
+        self._auto_keywords = ""
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+
+        self._cats_lbl = QLabel()
+        self._cats_lbl.setObjectName("sectionSub")
+        self._cats_lbl.setWordWrap(True)
+        lay.addWidget(self._cats_lbl)
+
+        self._list = QListWidget()
+        lay.addWidget(self._list, 1)
+
+        self._none_lbl = QLabel(tr("wiz_formats_none"))
+        self._none_lbl.setWordWrap(True)
+        lay.addWidget(self._none_lbl)
+
+        btns = QHBoxLayout()
+        self._all_btn = QPushButton(tr("wiz_formats_select_all"))
+        self._all_btn.clicked.connect(lambda: self._set_all(Qt.Checked))
+        self._none_btn = QPushButton(tr("wiz_formats_select_none"))
+        self._none_btn.clicked.connect(lambda: self._set_all(Qt.Unchecked))
+        btns.addWidget(self._all_btn)
+        btns.addWidget(self._none_btn)
+        btns.addStretch()
+        lay.addLayout(btns)
+
+        form = QFormLayout()
+        self._custom = QLineEdit()
+        self._custom.setPlaceholderText(tr("wiz_formats_custom_ph"))
+        form.addRow(tr("wiz_formats_custom"), self._custom)
+        self._keywords = QLineEdit()
+        self._keywords.setPlaceholderText(tr("wiz_keywords_ph"))
+        form.addRow(tr("wiz_keywords"), self._keywords)
+        lay.addLayout(form)
+
+        self._terminal = QCheckBox(tr("wiz_terminal"))
+        lay.addWidget(self._terminal)
+
+        hint = QLabel(tr("wiz_formats_hint"))
+        hint.setObjectName("sectionSub")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+    def _set_all(self, state) -> None:
+        for i in range(self._list.count()):
+            self._list.item(i).setCheckState(state)
+
+    def _checked(self) -> list[str]:
+        return [self._list.item(i).data(Qt.UserRole)
+                for i in range(self._list.count())
+                if self._list.item(i).checkState() == Qt.Checked]
+
+    def initializePage(self):
+        wiz = self.wizard()
+        if not isinstance(wiz, AppImageInstallWizard):
+            return
+        category = wiz.data.get("category", "Utility")
+        if self._seeded_for == category:
+            return
+        first = self._seeded_for is None
+        self._seeded_for = category
+
+        profile = appimage_profiles.profile_for(category)
+        listed = {f.mime for f in profile.formats}
+        if first and wiz.data.get("edit"):
+            checked = set(wiz.data.get("mimes", []))
+            extras = [m for m in wiz.data.get("mimes", []) if m not in listed]
+            self._custom.setText(", ".join(extras))
+            self._keywords.setText(wiz.data.get("keywords", ""))
+            self._terminal.setChecked(bool(wiz.data.get("terminal")))
+        else:
+            checked = set(appimage_profiles.default_mimes(category))
+
+        self._list.clear()
+        for fmt in profile.formats:
+            item = QListWidgetItem(f"{fmt.label}  ({fmt.mime})")
+            item.setData(Qt.UserRole, fmt.mime)
+            item.setToolTip(fmt.mime)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if fmt.mime in checked else Qt.Unchecked)
+            self._list.addItem(item)
+
+        has_formats = bool(profile.formats)
+        self._list.setVisible(has_formats)
+        self._all_btn.setVisible(has_formats)
+        self._none_btn.setVisible(has_formats)
+        self._none_lbl.setVisible(not has_formats)
+        self._cats_lbl.setText(tr("wiz_formats_categories",
+                                   cats=", ".join(profile.categories)))
+
+        # Palabras clave sugeridas: solo si el usuario no las tocó.
+        suggested = ", ".join(appimage_profiles.suggested_keywords(category))
+        current = self._keywords.text().strip()
+        if not (first and wiz.data.get("edit")) and current in ("", self._auto_keywords):
+            self._keywords.setText(suggested)
+        self._auto_keywords = suggested
+
+    def validatePage(self) -> bool:
+        wiz = self.wizard()
+        if not isinstance(wiz, AppImageInstallWizard):
+            return True
+        custom = appimage_profiles.split_mimes(self._custom.text())
+        invalid = [m for m in custom if not appimage_profiles.is_valid_mime(m)]
+        if invalid:
+            QMessageBox.warning(self, tr("wiz_formats_title"),
+                                tr("wiz_formats_invalid", items=", ".join(invalid)))
+            return False
+        mimes = self._checked()
+        mimes += [m for m in custom if m not in mimes]
+        wiz.data["mimes"] = mimes
+        wiz.data["keywords"] = self._keywords.text().strip()
+        wiz.data["terminal"] = self._terminal.isChecked()
+        return True
+
+
+# Página 5 — resumen y confirmación
 
 class _SummaryPage(QWizardPage):
     def __init__(self, parent=None):
@@ -511,55 +677,137 @@ class _SummaryPage(QWizardPage):
         if not isinstance(wiz, AppImageInstallWizard):
             return
         d = wiz.data
+        formats = html.escape(", ".join(d.get("mimes", []))) or "—"
+        replace_note = ""
+        if d.get("edit") and d.get("path") != d.get("original_path"):
+            replace_note = "<br><br>" + html.escape(tr("wiz_summary_replace", path=d.get("path", "")))
         self._lbl.setText(
-            f"<b>{tr('add_appimage_name')}:</b> {d.get('name','')}<br>"
-            f"<b>{tr('wiz_description')}:</b> {d.get('description','') or '—'}<br>"
+            f"<b>{tr('add_appimage_name')}:</b> {html.escape(d.get('name',''))}<br>"
+            f"<b>{tr('wiz_description')}:</b> {html.escape(d.get('description','')) or '—'}<br>"
             f"<b>{tr('add_appimage_category')}:</b> {d.get('category','')}<br>"
-            f"<b>{tr('wiz_file_title')}:</b> {d.get('path','')}"
+            f"<b>{tr('wiz_summary_formats')}:</b> {formats}<br>"
+            f"<b>{tr('wiz_keywords')}:</b> {html.escape(d.get('keywords','')) or '—'}<br>"
+            f"<b>{tr('wiz_file_title')}:</b> {html.escape(d.get('path',''))}"
+            f"{replace_note}"
         )
 
 
 class AppImageInstallWizard(QWizard):
-    """Asistente de 4 pasos para instalar un AppImage vía aimg."""
+    """Asistente para instalar (o editar) un AppImage vía aimg: archivo,
+    detalles, categoría/ícono, formatos y confirmación."""
 
-    def __init__(self, parent=None, initial_path: str = ""):
+    def __init__(self, parent=None, initial_path: str = "", edit_pkg=None):
         super().__init__(parent)
-        self.setWindowTitle(tr("add_appimage_title"))
+        edit = edit_pkg is not None
+        self.setWindowTitle(tr("wiz_edit_title") if edit else tr("add_appimage_title"))
         self.setWizardStyle(QWizard.ModernStyle)
         self.setOption(QWizard.NoBackButtonOnStartPage, True)
-        self.resize(480, 360)
+        self.setAcceptDrops(True)
+        self.resize(560, 500)
 
         # Datos recolectados a través de las páginas
-        self.data: dict = {"path": "", "name": "", "description": "",
-                            "category": "Utility", "icon": "application-x-executable"}
+        self.data: dict = {"path": "", "original_path": "", "name": "",
+                            "description": "", "category": "Utility",
+                            "icon": "application-x-executable",
+                            "mimes": [], "keywords": "", "terminal": False,
+                            "edit": edit}
+        if edit:
+            self._load_existing(edit_pkg)
 
         self._file_page = _FilePage(self)
         self.addPage(self._file_page)
         self.addPage(_DetailsPage(self))
         self.addPage(_CategoryIconPage(self))
+        self.addPage(_FormatsPage(self))
         self.addPage(_SummaryPage(self))
 
-        self.setButtonText(QWizard.FinishButton, tr("wiz_install_btn"))
+        self.setButtonText(QWizard.FinishButton,
+                           tr("wiz_save_btn") if edit else tr("wiz_install_btn"))
+        # Next/Back/Cancel venían en inglés (textos por defecto de Qt).
+        from . import dialog_i18n
+        dialog_i18n.localize_wizard(self)
 
-        if initial_path:
+        if edit:
+            self._file_page.set_edit_mode()
+            self._file_page.set_path(self.data["path"])
+        elif initial_path:
             # Viene de arrastrar-y-soltar un .AppImage: precargamos el
             # archivo para que el usuario no tenga que buscarlo de nuevo.
             self._file_page.set_path(initial_path)
 
+    # Soltar otro .AppImage sobre la ventana reemplaza el elegido.
+    def dragEnterEvent(self, event):
+        if _urls_to_appimages(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
-def run_appimage_install_wizard(parent, task_manager, initial_path: str = "") -> bool:
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        paths = _urls_to_appimages(event.mimeData())
+        if not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.replace_file(paths[0])
+
+    def replace_file(self, path: str) -> None:
+        old = self._file_page.path
+        self._file_page.set_path(path)
+        self.data["path"] = path
+        if not self.data.get("edit"):
+            # Si el nombre seguía siendo el sugerido del archivo anterior,
+            # se sugiere el del nuevo.
+            details = self.page(1)
+            if old and details._name.text() in ("", _guess_name(old)):
+                details._name.setText(_guess_name(path))
+                self.data["name"] = _guess_name(path)
+        if self.currentId() > 0:
+            self.restart()
+
+    def _load_existing(self, pkg) -> None:
+        """Precarga los datos de un AppImage local ya instalado."""
+        meta = appimage_desktop.read_meta(pkg.desktop_path)
+        category = appimage_profiles.main_category(
+            meta.get("categories", []), CATEGORIES,
+            pkg.category if pkg.category in CATEGORIES else "Utility")
+        self.data.update(
+            path=pkg.source_path,
+            original_path=pkg.source_path,
+            name=pkg.pkgname or pkg.name,
+            description=meta.get("comment") or pkg.description or "",
+            category=category,
+            icon=meta.get("icon") or pkg.icon_name or "application-x-executable",
+            mimes=meta.get("mimes", []),
+            keywords=", ".join(meta.get("keywords", [])),
+            terminal=bool(meta.get("terminal")),
+        )
+
+
+def run_appimage_install_wizard(parent, task_manager, initial_path: str = "",
+                                edit_pkg=None, on_done=None) -> bool:
     """Abre el asistente de instalación de AppImage y, si el usuario lo
     confirma, encola la tarea de instalación en `task_manager`. Se usa
-    tanto desde el botón "Agregar AppImage" como al soltar un archivo
-    .AppImage sobre la ventana (arrastrar-y-soltar).
+    desde el botón "Agregar AppImage", al soltar un .AppImage sobre la
+    ventana (arrastrar-y-soltar) y, con `edit_pkg`, para editar un
+    AppImage local ya instalado (`on_done` se llama tras guardar).
 
-    Devuelve True si se encoló una instalación."""
+    Devuelve True si se encoló una tarea o se guardaron los cambios."""
     from backend import appimage_backend
+    title = tr("wiz_edit_title") if edit_pkg is not None else tr("add_appimage_title")
     if not appimage_backend.is_available():
-        QMessageBox.warning(parent, tr("add_appimage_title"), tr("add_appimage_error_no_fpm"))
+        QMessageBox.warning(parent, title, tr("add_appimage_error_no_fpm"))
         return False
 
-    wizard = AppImageInstallWizard(parent, initial_path=initial_path)
+    if edit_pkg is not None:
+        edit_pkg.desktop_path = appimage_backend.local_desktop_path(edit_pkg)
+        if not edit_pkg.desktop_path:
+            QMessageBox.warning(parent, title, tr("wiz_edit_no_desktop"))
+            return False
+
+    wizard = AppImageInstallWizard(parent, initial_path=initial_path, edit_pkg=edit_pkg)
     if wizard.exec() != AppImageInstallWizard.Accepted:
         return False
 
@@ -567,7 +815,37 @@ def run_appimage_install_wizard(parent, task_manager, initial_path: str = "") ->
     if not d.get("path") or not d.get("name"):
         return False
 
+    meta = {
+        "comment": d.get("description", ""),
+        "icon": d.get("icon", ""),
+        "category": d.get("category", "Utility"),
+        "mimes": list(d.get("mimes", [])),
+        "keywords": d.get("keywords", ""),
+        "terminal": bool(d.get("terminal")),
+    }
+
     from backend.models import Package, PackageSource, PackageStatus, TaskType
+    if edit_pkg is not None:
+        edit_pkg.description = meta["comment"]
+        edit_pkg.category = meta["category"]
+        edit_pkg.summary = meta["category"]
+        edit_pkg.icon_name = meta["icon"] or edit_pkg.icon_name
+        replaced = (os.path.abspath(d["path"]) != os.path.abspath(d.get("original_path", "")))
+        if replaced:
+            # Archivo nuevo: se actualiza con aimg y los metadatos se
+            # reaplican al terminar la tarea.
+            edit_pkg.source_path = d["path"]
+            edit_pkg.desktop_meta = meta
+            task_manager.submit(edit_pkg, TaskType.UPDATE)
+            return True
+        ok, message = appimage_backend.apply_local_metadata(edit_pkg, meta)
+        if not ok:
+            QMessageBox.warning(parent, title, tr("wiz_edit_failed", error=message))
+            return False
+        if on_done is not None:
+            on_done()
+        return True
+
     pkg = Package(
         id=f"appimage:{d['name']}",
         name=d["name"],
@@ -579,6 +857,7 @@ def run_appimage_install_wizard(parent, task_manager, initial_path: str = "") ->
         category=d.get("category", "Utility"),
         appstream_id=d["name"],
         source_path=d["path"],
+        desktop_meta=meta,
     )
     task_manager.submit(pkg, TaskType.INSTALL)
     return True

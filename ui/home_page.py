@@ -10,17 +10,16 @@ from PySide6.QtCore import Qt, Signal, QThread, Slot, QTimer
 from PySide6.QtGui import QPainter, QBrush, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QScrollArea, QFrame, QGridLayout, QSizePolicy,
-    QStackedWidget,
+    QFrame, QGridLayout, QSizePolicy, QStackedWidget,
 )
 
 from backend.models import Package
 from backend.system_detect import show_xbps, show_flatpak
 from .icon_widget import AppIconWidget, _IconDownloadThread, _ACTIVE_ICON_THREADS
 from .native_widgets import (
-    BadgeLabel, CardFrame, FeaturedBannerFrame, ChipNavButton,
-    MultilineElideLabel, BackButton, animate_grid_reflow,
-    CategoryTileButton, CategoryPill, CategoryHero, SmoothScrollArea, attach_hover_lift,
+    CardFrame, FeaturedBannerFrame, ChipNavButton, MultilineElideLabel,
+    BackButton, animate_grid_reflow, CategoryTileButton,
+    CategoryHero, SmoothScrollArea, attach_hover_lift,
 )
 from core.i18n import tr, tr_category, get_current_language
 from core.catalog import rank_home_apps
@@ -682,6 +681,7 @@ class HomePage(QWidget):
         # Ya no vive en la cinta superior de main_window: esa fila queda
         # ahora dedicada solo a la búsqueda.
         self._cat_tiles_container = QWidget()
+        self._cat_tiles: list = []
         self._cat_tiles_grid = QGridLayout(self._cat_tiles_container)
         self._cat_tiles_grid.setSpacing(_CARD_SPACING)
         for cat in CATEGORIES[1:]:  # sin "All"
@@ -690,9 +690,9 @@ class HomePage(QWidget):
             idx = CATEGORIES[1:].index(cat)
             tile = CategoryTileButton(icon_svg, tr_category(cat), (c1, c2), idx)
             tile.clicked.connect(lambda checked=False, c=cat: self._on_tile_clicked(c))
-            self._cat_tiles_grid.addWidget(tile, idx // 3, idx % 3)
-        for col in range(3):
-            self._cat_tiles_grid.setColumnStretch(col, 1)
+            self._cat_tiles.append(tile)
+        self._tile_cols = 0
+        self._layout_tiles(3)
         self._v.addWidget(self._cat_tiles_container)
 
         # Section header
@@ -732,6 +732,7 @@ class HomePage(QWidget):
         self._cat_header_lay = cat_header_lay
         self._cat_back_btn = BackButton(tr("back"))
         self._cat_back_btn.clicked.connect(self._show_explore)
+        self.refresh_back_button()
         cat_header_lay.addWidget(self._cat_back_btn)
         cat_header_lay.addStretch()
         cat_header_lay.addStretch()
@@ -807,12 +808,14 @@ class HomePage(QWidget):
         )
 
         if not top_pkgs:
-            self._top_apps_carousel.setVisible(False)
+            self._has_top_apps = False
             self._top_apps_carousel.set_packages([])
+            self._apply_view_mode()
             return
 
-        self._top_apps_carousel.setVisible(True)
+        self._has_top_apps = True
         self._top_apps_carousel.set_packages(top_pkgs)
+        self._apply_view_mode()
 
     def _on_tile_clicked(self, category: str) -> None:
         self.category_opened.emit(category)
@@ -823,13 +826,52 @@ class HomePage(QWidget):
         directo a la página de una categoría."""
         self._open_category(category)
 
+    def in_category(self) -> bool:
+        return self._stack.currentIndex() == self._PAGE_CATEGORY
+
+    def refresh_back_button(self) -> None:
+        """En la disposición Yelena el botón Volver vive en la barra superior."""
+        import core.layout as nav_layout
+        btn = getattr(self, "_cat_back_btn", None)
+        if btn is not None:
+            btn.setVisible(not nav_layout.back_in_header())
+
     def show_root(self) -> None:
         """API pública: vuelve a la vista principal de Explorar (top apps /
         populares), salga de donde salga (categoría o ya en la raíz)."""
         self._show_explore()
 
+    def _layout_tiles(self, cols: int) -> None:
+        """Mosaicos de categoría en 3 columnas, o en 2 si la ventana es estrecha."""
+        if cols == self._tile_cols:
+            return
+        self._tile_cols = cols
+        for tile in self._cat_tiles:
+            self._cat_tiles_grid.removeWidget(tile)
+        for col in range(3):
+            self._cat_tiles_grid.setColumnStretch(col, 1 if col < cols else 0)
+        for i, tile in enumerate(self._cat_tiles):
+            self._cat_tiles_grid.addWidget(tile, i // cols, i % cols)
+
     def set_category_tiles_visible(self, visible: bool) -> None:
-        self._cat_tiles_container.setVisible(visible)
+        self._tiles_wanted = visible
+        self._apply_view_mode()
+
+    def set_view_mode(self, mode: str) -> None:
+        """"all" (todo), "foryou" (destacadas + populares) o "categories"
+        (solo mosaicos de categoría); usado por la disposición móvil."""
+        if mode != getattr(self, "_view_mode", "all"):
+            self._view_mode = mode
+            self._apply_view_mode()
+
+    def _apply_view_mode(self) -> None:
+        mode = getattr(self, "_view_mode", "all")
+        tiles = getattr(self, "_tiles_wanted", True)
+        has_top = getattr(self, "_has_top_apps", True)
+        self._cat_tiles_container.setVisible(tiles and mode in ("all", "categories"))
+        self._top_apps_carousel.setVisible(has_top and mode in ("all", "foryou"))
+        self._section_hdr.setVisible(mode in ("all", "foryou"))
+        self._grid_container.setVisible(mode in ("all", "foryou"))
 
     def _open_category(self, category: str):
         """Navega a la página de categoría con TODA la biblioteca de esa
@@ -885,12 +927,33 @@ class HomePage(QWidget):
             self._render_category_grid(pkgs)
 
     def _compute_cols(self) -> int:
+        if getattr(self, "_square", False):
+            return 2
         return grid_columns(self._content_width())
+
+    def set_square_mode(self, on: bool) -> None:
+        """Modo móvil: tarjetas cuadradas en 2 columnas, a todo el ancho."""
+        on = bool(on)
+        if on != getattr(self, "_square", False):
+            self._square = on
+            self._apply_responsive_layout()
+
+    def _square_card_h(self) -> int:
+        from .app_grid import card_width
+        return card_width(self._content_width(), 2)
+
+    def _style_card(self, card) -> None:
+        if getattr(self, "_square", False):
+            card.setFixedHeight(max(150, self._square_card_h()))
+        else:
+            card.setFixedHeight(_CARD_H)
 
     def _content_width(self) -> int:
         """Ancho del área de contenido (destacadas + grid): 80% del ancho
         de la ventana, para que "Explorar" no se estire de punta a
         punta en pantallas anchas (ver _apply_responsive_layout)."""
+        if getattr(self, "_square", False):
+            return max(240, self.width() - 24)
         return content_width(self.width())
 
     def _apply_responsive_layout(self):
@@ -907,8 +970,14 @@ class HomePage(QWidget):
         # siempre alineado con el ancho real del contenido.
         self._cat_header_lay.setContentsMargins(margin, 16, margin, 8)
 
+        self._layout_tiles(2 if w < 560 else 3)
         new_cols = self._compute_cols()
-        if new_cols != self._grid_cols:
+        square = getattr(self, "_square", False)
+        shape_changed = square != getattr(self, "_rendered_square", False)
+        self._rendered_square = square
+        for card in (*self._cards_cache, *self._category_cards_cache):
+            self._style_card(card)
+        if new_cols != self._grid_cols or shape_changed:
             self._grid_cols = new_cols
             if self._all_packages:
                 self._render_grid(self._popular())
@@ -946,6 +1015,7 @@ class HomePage(QWidget):
 
         for i, pkg in enumerate(packages):
             card = AppCard(pkg)
+            self._style_card(card)
             card.clicked.connect(self.app_selected)
             self._grid.addWidget(card, i // cols, i % cols)
             self._cards_cache.append(card)
@@ -982,6 +1052,7 @@ class HomePage(QWidget):
         for i in range(start, end):
             pkg = self._category_render_queue[i]
             card = AppCard(pkg)
+            self._style_card(card)
             card.clicked.connect(self.app_selected)
             self._cat_grid.addWidget(card, i // cols, i % cols)
             self._category_cards_cache.append(card)

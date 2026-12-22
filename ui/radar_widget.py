@@ -4,7 +4,7 @@ import math
 import random
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, Qt, QTimer
 from PySide6.QtGui import (
     QColor, QConicalGradient, QPainter, QPainterPath, QPalette, QPen,
 )
