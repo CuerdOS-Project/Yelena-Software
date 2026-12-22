@@ -14,12 +14,12 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QCheckBox, QComboBox, QFrame, QScrollArea, QRadioButton,
-    QButtonGroup, QTabWidget, QMessageBox,
+    QButtonGroup, QStackedWidget, QMessageBox,
 )
 
 import core.settings as app_settings
 import core.layout as nav_layout
-from .native_widgets import InstallButton
+from .native_widgets import InstallButton, SegmentedControl
 from core.i18n import tr, set_language, SUPPORTED
 from backend.system_detect import show_xbps, show_flatpak
 
@@ -252,9 +252,25 @@ class SettingsPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
 
-        tabs = QTabWidget()
-        tabs.setObjectName("settingsTabs")
-        root.addWidget(tabs)
+        tab_bar = QWidget()
+        tab_bar.setObjectName("settingsTabBar")
+        tab_bar_layout = QHBoxLayout(tab_bar)
+        tab_bar_layout.setContentsMargins(20, 16, 20, 8)
+        tab_bar_layout.setSpacing(10)
+        self._tab_keys = {"general": 0, "store": 1, "packages": 2}
+        self._tab_control = SegmentedControl([
+            ("general", tr("settings_tab_general")),
+            ("store", tr("settings_tab_store")),
+            ("packages", tr("settings_tab_packages")),
+        ])
+        self._tab_control.changed.connect(self._select_settings_tab)
+        tab_bar_layout.addWidget(self._tab_control)
+        tab_bar_layout.addStretch(1)
+        root.addWidget(tab_bar)
+
+        self._tab_pages = QStackedWidget()
+        self._tab_pages.setObjectName("settingsTabPages")
+        root.addWidget(self._tab_pages, stretch=1)
 
         general_page = QWidget()
         general_scroll = QScrollArea()
@@ -394,6 +410,7 @@ class SettingsPage(QWidget):
         v.addWidget(self._am_fusion_status_lbl)
         self._am_fusion_btn = InstallButton(tr("settings_am_fusion_install"))
         self._am_fusion_btn.setMinimumWidth(0)
+        self._am_fusion_btn.setMaximumWidth(220)
         self._am_fusion_btn.clicked.connect(self._on_am_fusion_button)
         v.addWidget(self._am_fusion_btn)
         self._start_am_fusion_status_check()
@@ -579,7 +596,7 @@ class SettingsPage(QWidget):
         cat_row.addWidget(QLabel(tr("settings_cat_mode")))
         self._cat_mode_combo = QComboBox()
         self._cat_mode_combo.setObjectName("settingsCombo")
-        for key in ("home", "nav", "bottom"):
+        for key in ("home", "nav", "bottom", "side"):
             self._cat_mode_combo.addItem(tr(f"settings_cat_mode_{key}"), key)
         cidx = self._cat_mode_combo.findData(app_settings.get("cat_nav_mode", "home"))
         self._cat_mode_combo.setCurrentIndex(max(cidx, 0))
@@ -642,9 +659,8 @@ class SettingsPage(QWidget):
 
         v.addStretch()
 
-        tabs.addTab(general_page, tr("settings_tab_general"))
-        tabs.addTab(store_page, tr("settings_tab_store"))
-        tabs.addTab(package_page, tr("settings_tab_packages"))
+        for page in (general_page, store_page, package_page):
+            self._tab_pages.addWidget(page)
 
         # Guardado automático: no hay botón ni línea divisora inferior.
         self._lang_combo.currentIndexChanged.connect(self._on_auto_save)
@@ -665,6 +681,11 @@ class SettingsPage(QWidget):
             self._chk_check_startup,
         ):
             checkbox.stateChanged.connect(self._on_auto_save)
+
+    def _select_settings_tab(self, key: str) -> None:
+        index = self._tab_keys.get(key)
+        if index is not None:
+            self._tab_pages.setCurrentIndex(index)
 
     # Repositorios Flatpak
 

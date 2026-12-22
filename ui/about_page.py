@@ -1,4 +1,4 @@
-# yl-soft — About Page (v2: banner de acento + grilla de información)
+# yl-soft — About Page
 
 from __future__ import annotations
 
@@ -9,122 +9,66 @@ from PySide6.QtCore import (
     Qt, QSize, QCoreApplication, qVersion, Signal,
     QPropertyAnimation, QEasingCurve, QParallelAnimationGroup,
 )
-from PySide6.QtGui import (
-    QGuiApplication, QIcon, QPalette, QPixmap,
-)
+from PySide6.QtGui import QGuiApplication, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QGraphicsOpacityEffect,
+    QGraphicsOpacityEffect, QScrollArea, QFrame, QSizePolicy,
 )
 
 from core.i18n import tr
 from core.svg_icons import svg_pixmap
-from .native_widgets import CardFrame, FeaturedBannerFrame
+from .native_widgets import CardFrame
+from .theme import semantic_color
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_COL_W = 600   # ancho de la columna principal (banner, descripción y grilla)
+_COLUMN_WIDTH = 560
+_MARGIN = 24
+_COMPACT_MARGIN = 12
+_ART_WIDTH = 230
+_ART_HEIGHT = 330
+_ART_GAP = 40
+_ART_MIN_PAGE_WIDTH = _COLUMN_WIDTH + _ART_WIDTH + _ART_GAP + 2 * _MARGIN
 
 
-def _set_font(widget, pt: int, bold: bool = False, italic: bool = False):
-    """Aplica tamaño/negrita/cursiva con QFont (sin QSS)."""
-    f = widget.font()
-    f.setPointSize(pt)
-    if bold:
-        f.setBold(True)
-    if italic:
-        f.setItalic(True)
-    widget.setFont(f)
+def _set_font(widget, points: int, bold: bool = False, italic: bool = False) -> None:
+    font = widget.font()
+    font.setPointSize(points)
+    font.setBold(bold)
+    font.setItalic(italic)
+    widget.setFont(font)
 
 
-def _load_app_icon(size: int = 64) -> QPixmap | None:
-    """Carga yl-soft.svg desde el directorio raíz; fallback al tema."""
+def _load_app_icon(size: int = 72) -> QPixmap | None:
     from backend import store
+
     icon = store.find_app_icon()
-    if not icon.isNull():
-        px = icon.pixmap(QSize(size, size))
-        if not px.isNull() and px.width() > 0:
-            return px
-    return None
-
-
-def _theme_pixmap(names: list[str], size: int = 18) -> QPixmap | None:
-    for name in names:
-        icon = QIcon.fromTheme(name)
-        if not icon.isNull():
-            px = icon.pixmap(QSize(size, size))
-            if not px.isNull() and px.width() > 0:
-                return px
-    return None
-
-
-class _InfoCard(CardFrame):
-    """Tarjeta etiqueta/valor: icono SVG monocromo centrado en vertical,
-    alto fijo para que las cuatro tarjetas de la grilla queden alineadas."""
-
-    HEIGHT = 76
-
-    def __init__(self, icon_name, label, value_html, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(self.HEIGHT)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 0, 18, 0)
-        lay.setSpacing(14)
-
-        muted = QGuiApplication.palette().color(QPalette.PlaceholderText).name()
-        icon_lbl = QLabel()
-        icon_lbl.setFixedSize(26, 26)
-        icon_lbl.setAlignment(Qt.AlignCenter)
-        icon_lbl.setPixmap(svg_pixmap(icon_name, 22, muted,
-                                      QGuiApplication.primaryScreen().devicePixelRatio()
-                                      if QGuiApplication.primaryScreen() else 1.0))
-        lay.addWidget(icon_lbl, 0, Qt.AlignVCenter)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(3)
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.addStretch(1)
-
-        lbl = QLabel(label)
-        lbl.setObjectName("sectionSub")
-        _set_font(lbl, 10)
-        text_col.addWidget(lbl)
-
-        val = QLabel(value_html)
-        val.setTextFormat(Qt.RichText)
-        val.setOpenExternalLinks(True)
-        _set_font(val, 12, bold=True)
-        text_col.addWidget(val)
-        text_col.addStretch(1)
-
-        lay.addLayout(text_col, 1)
+    if icon.isNull():
+        return None
+    pixmap = icon.pixmap(QSize(size, size))
+    return pixmap if not pixmap.isNull() and pixmap.width() > 0 else None
 
 
 class _YelenaGreeting(QWidget):
-    """Ilustración secreta de Yelena, revelada desde el easter egg de About."""
-
-    _ART_WIDTH = 230
-    _ART_HEIGHT = 330
-    _GAP = 40   # separación con la columna principal (parte del propio widget)
+    """Ilustración secreta que se revela junto a la ficha de la aplicación."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(self._ART_WIDTH + self._GAP)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, self._GAP, 0)
-        lay.setSpacing(0)
+        self.setFixedWidth(_ART_WIDTH + _ART_GAP)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, _ART_GAP, 0)
+        layout.setSpacing(0)
 
         self._image = QLabel()
-        self._image.setFixedSize(self._ART_WIDTH, self._ART_HEIGHT)
+        self._image.setFixedSize(_ART_WIDTH, _ART_HEIGHT)
         self._image.setAlignment(Qt.AlignCenter)
         self._image.hide()
-        lay.addWidget(self._image)
+        layout.addWidget(self._image)
 
     def unlock(self) -> bool:
-        """Carga y muestra la imagen procesada en resources/images/yelena.kdi."""
-        path = os.path.join(_ROOT, "resources", "images", "yelena.kdi")
+        image_path = os.path.join(_ROOT, "resources", "images", "yelena.kdi")
         try:
             from core.kdi_image import decode_kdi
-            with open(path, "rb") as image_file:
+            with open(image_path, "rb") as image_file:
                 art = QPixmap()
                 if not art.loadFromData(decode_kdi(image_file.read())):
                     return False
@@ -133,8 +77,10 @@ class _YelenaGreeting(QWidget):
 
         screen = QGuiApplication.primaryScreen()
         dpr = screen.devicePixelRatio() if screen else 1.0
-        art = art.scaled(round(self._ART_WIDTH * dpr), round(self._ART_HEIGHT * dpr),
-                         Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        art = art.scaled(
+            round(_ART_WIDTH * dpr), round(_ART_HEIGHT * dpr),
+            Qt.KeepAspectRatio, Qt.SmoothTransformation,
+        )
         art.setDevicePixelRatio(dpr)
         self._image.setPixmap(art)
         self._image.show()
@@ -151,144 +97,164 @@ class _ClickableLogo(QLabel):
 
 
 class AboutPage(QWidget):
-    """Página de información de la aplicación."""
+    """Página About sencilla, con el Easter Egg clásico de Yelena."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("aboutPage")
+        self._logo_clicks = 0
+        self._yelena_unlocked = False
+        self._yelena_animation = None
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        page_layout.addWidget(self._scroll)
 
-        # Fila [estirar | arte secreto | columna | estirar]. Sin espaciado propio:
-        # con el arte oculto, la columna queda exactamente centrada.
+        content = QWidget()
+        content.setObjectName("aboutContent")
+        self._scroll.setWidget(content)
+        self._root = QVBoxLayout(content)
+        self._root.setContentsMargins(_MARGIN, _MARGIN, _MARGIN, _MARGIN)
+        self._root.setSpacing(0)
+
+        # La ilustración secreta ocupa el lado izquierdo solo al desbloquearse.
         outer = QHBoxLayout()
-        outer.setSpacing(0)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
         outer.addStretch(1)
 
         self._yelena = _YelenaGreeting()
-        self._yelena_unlocked = False
-        self._yelena_animation = None
         self._yelena.hide()
         outer.addWidget(self._yelena, 0, Qt.AlignVCenter)
 
-        col_w = QWidget()
-        col_w.setFixedWidth(_COL_W)
-        col = QVBoxLayout(col_w)
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(16)
+        column = QWidget()
+        column.setMaximumWidth(_COLUMN_WIDTH)
+        column.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        column_layout = QVBoxLayout(column)
+        column_layout.setContentsMargins(0, 0, 0, 0)
+        column_layout.setSpacing(20)
 
-        # ─── Banner de encabezado (ícono grande + nombre + versión) ───
-        banner = FeaturedBannerFrame()
-        banner_v = QVBoxLayout(banner)
-        banner_v.setContentsMargins(32, 36, 32, 32)
-        banner_v.setSpacing(10)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(18)
+        self._logo = _ClickableLogo()
+        self._logo.setFixedSize(72, 72)
+        self._logo.setAlignment(Qt.AlignCenter)
+        self._logo.setCursor(Qt.PointingHandCursor)
+        self._logo.setToolTip(tr("about_logo_easter_egg_hint"))
+        self._logo.clicked.connect(self._on_logo_clicked)
+        icon = _load_app_icon(72)
+        if icon is not None:
+            self._logo.setPixmap(icon)
+        header.addWidget(self._logo, 0, Qt.AlignVCenter)
 
-        icon_lbl = _ClickableLogo()
-        icon_lbl.setAlignment(Qt.AlignCenter)
-        icon_lbl.setFixedSize(88, 88)
-        icon_lbl.setCursor(Qt.PointingHandCursor)
-        icon_lbl.setToolTip(tr("about_logo_easter_egg_hint"))
-        self._logo_clicks = 0
-        icon_lbl.clicked.connect(self._on_logo_clicked)
-        px = _load_app_icon(size=88)
-        if px:
-            icon_lbl.setPixmap(px)
-        banner_v.addWidget(icon_lbl, 0, Qt.AlignHCenter)
-        banner_v.addSpacing(4)
+        title_block = QVBoxLayout()
+        title_block.setSpacing(3)
+        title = QLabel(tr("about_title"))
+        title.setObjectName("detailName")
+        title.setWordWrap(True)
+        _set_font(title, 22, bold=True)
+        title_block.addWidget(title)
+        version = QLabel(f"{tr('about_version')} {QCoreApplication.applicationVersion() or '1.4'}")
+        version.setObjectName("detailVersion")
+        _set_font(version, 10, italic=True)
+        title_block.addWidget(version)
+        title_block.addStretch(1)
+        header.addLayout(title_block, 1)
+        column_layout.addLayout(header)
 
-        name_lbl = QLabel(tr("about_title"))
-        name_lbl.setObjectName("detailName")
-        name_lbl.setAlignment(Qt.AlignCenter)
-        name_lbl.setWordWrap(True)
-        _set_font(name_lbl, 22, bold=True)
-        banner_v.addWidget(name_lbl)
+        description = QLabel(tr("about_description"))
+        description.setObjectName("detailDesc")
+        description.setWordWrap(True)
+        _set_font(description, 11)
+        column_layout.addWidget(description)
 
-        ver_lbl = QLabel(f"{tr('about_version')} {QCoreApplication.applicationVersion()}")
-        ver_lbl.setObjectName("detailVersion")
-        ver_lbl.setAlignment(Qt.AlignCenter)
-        _set_font(ver_lbl, 11, italic=True)
-        banner_v.addWidget(ver_lbl)
+        details = QWidget()
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(0, 4, 0, 4)
+        details_layout.setSpacing(0)
+        green = semantic_color("success", self).name()
+        website = (
+            f'<a href="https://cuerdos.es" style="color:{green}; '
+            f'text-decoration:underline">{tr("about_source")}</a>'
+        )
+        details_rows = (
+            (tr("about_license_label"), tr("about_license_value")),
+            (tr("about_qt_label"), f"Qt {qVersion()} / PySide {_pyside_version}"),
+            (tr("about_authors_label"), tr("about_authors_value")),
+            (tr("about_source_label"), website),
+        )
+        self._detail_labels = []
+        for index, (label_text, value_text) in enumerate(details_rows):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 10, 0, 10)
+            row.setSpacing(16)
+            label = QLabel(label_text)
+            label.setObjectName("sectionSub")
+            label.setMinimumWidth(112)
+            value = QLabel(value_text)
+            value.setObjectName("detailDesc")
+            value.setTextFormat(Qt.RichText)
+            value.setOpenExternalLinks(True)
+            value.setWordWrap(True)
+            row.addWidget(label)
+            row.addWidget(value, 1)
+            details_layout.addLayout(row)
+            self._detail_labels.append((label, value))
+            if index < len(details_rows) - 1:
+                divider = QFrame()
+                divider.setFrameShape(QFrame.HLine)
+                divider.setFrameShadow(QFrame.Plain)
+                divider.setObjectName("aboutDivider")
+                details_layout.addWidget(divider)
+        column_layout.addWidget(details)
 
-        col.addWidget(banner)
-
-        # ─── Descripción ───
-        desc_card = CardFrame()
-        desc_v = QVBoxLayout(desc_card)
-        desc_v.setContentsMargins(28, 20, 28, 20)
-        desc = QLabel(tr("about_description"))
-        desc.setObjectName("detailDesc")
-        desc.setWordWrap(True)
-        desc.setAlignment(Qt.AlignCenter)
-        _set_font(desc, 11)
-        desc_v.addWidget(desc)
-        col.addWidget(desc_card)
-
-        # ─── Grilla de información: licencia, Qt, autores, web ───
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(16)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-
-        grid.addWidget(_InfoCard(
-            "about_license", tr("about_license_label"), tr("about_license_value"),
-        ), 0, 0)
-        grid.addWidget(_InfoCard(
-            "about_code", tr("about_qt_label"),
-            f"Qt {qVersion()} / PySide {_pyside_version}",
-        ), 0, 1)
-        grid.addWidget(_InfoCard(
-            "about_users", tr("about_authors_label"), tr("about_authors_value"),
-        ), 1, 0)
-        grid.addWidget(_InfoCard(
-            "about_globe", tr("about_source_label"),
-            f'<a href="https://cuerdos.es">{tr("about_source")}</a>',
-        ), 1, 1)
-        col.addLayout(grid)
-
-        # ─── Pie: leyenda copyleft corta, centrada y discreta ───
-        col.addSpacing(4)
         footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(0, 2, 0, 0)
         footer_row.setSpacing(6)
-        footer_row.addStretch()
+        footer_row.addStretch(1)
         mark = QLabel()
+        palette = QGuiApplication.palette()
+        screen = QGuiApplication.primaryScreen()
+        dpr = screen.devicePixelRatio() if screen else 1.0
         mark.setPixmap(svg_pixmap(
-            "copyleft", 14,
-            QGuiApplication.palette().color(QPalette.PlaceholderText).name()))
+            "copyleft", 14, palette.color(QPalette.PlaceholderText).name(), dpr,
+        ))
         footer_row.addWidget(mark, 0, Qt.AlignVCenter)
         footer = QLabel(tr("about_footer"))
         footer.setObjectName("sectionSub")
-        footer.setWordWrap(False)
         footer.setAlignment(Qt.AlignCenter)
+        footer.setWordWrap(True)
         _set_font(footer, 9)
-        footer_row.addWidget(footer, 0, Qt.AlignVCenter)
-        footer_row.addStretch()
-        col.addLayout(footer_row)
+        footer_row.addWidget(footer)
+        footer_row.addStretch(1)
+        column_layout.addLayout(footer_row)
 
-        outer.addWidget(col_w, 0, Qt.AlignVCenter)
+        outer.addWidget(column, 100, Qt.AlignVCenter)
         outer.addStretch(1)
-
-        root.addStretch(1)
-        root.addLayout(outer)
-        root.addStretch(1)
+        self._root.addStretch(1)
+        self._root.addLayout(outer)
+        self._root.addStretch(1)
 
     def _on_logo_clicked(self) -> None:
+        # Comportamiento original: tres clics en el logo revelan la ilustración.
         if self._yelena_unlocked or self._logo_clicks >= 3:
             return
         self._logo_clicks += 1
-        if self._logo_clicks == 3:
-            if self._yelena.unlock():
-                self._reveal_yelena_section()
+        if self._logo_clicks == 3 and self._yelena.unlock():
+            self._reveal_yelena()
 
-    def _reveal_yelena_section(self) -> None:
-        """Expande y desvanece en entrada toda la columna de Yelena."""
+    def _reveal_yelena(self) -> None:
         self._yelena_unlocked = True
+        if not self._art_fits():
+            return
+
         target_width = max(1, self._yelena.sizeHint().width())
         target_height = max(1, self._yelena.sizeHint().height())
-
         self._yelena.setMaximumWidth(0)
         self._yelena.setMaximumHeight(0)
         opacity = QGraphicsOpacityEffect(self._yelena)
@@ -304,23 +270,28 @@ class AboutPage(QWidget):
             animation.setEndValue(end_value)
             animation.setEasingCurve(QEasingCurve.OutCubic)
             group.addAnimation(animation)
-
         fade = QPropertyAnimation(opacity, b"opacity", group)
         fade.setDuration(360)
         fade.setStartValue(0.0)
         fade.setEndValue(1.0)
         fade.setEasingCurve(QEasingCurve.OutCubic)
         group.addAnimation(fade)
-        group.finished.connect(self._finish_yelena_reveal)
+        group.finished.connect(self._finish_reveal)
         self._yelena_animation = group
         group.start()
 
-    def _finish_yelena_reveal(self) -> None:
+    def _finish_reveal(self) -> None:
         self._yelena.setMaximumWidth(16777215)
         self._yelena.setMaximumHeight(16777215)
 
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        # La columna completa permanece oculta hasta desbloquearse; una vez
-        # revelada no vuelve a desaparecer al redimensionar la ventana.
-        self._yelena.setVisible(self._yelena_unlocked)
+    def _art_fits(self) -> bool:
+        return self.width() >= _ART_MIN_PAGE_WIDTH
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = self.width() < 560
+        margin = _COMPACT_MARGIN if compact else _MARGIN
+        self._root.setContentsMargins(margin, margin, margin, margin)
+        for label, _value in self._detail_labels:
+            label.setMinimumWidth(92 if compact else 112)
+        self._yelena.setVisible(self._yelena_unlocked and self._art_fits())

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import glob
+import plistlib
 import re
 import shutil
 import subprocess
@@ -125,29 +127,48 @@ def _map_section(section: str) -> str:
 
 
 def _parse_size_bytes(value: str) -> int:
-    match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)?", value or "", re.I)
+    """Convierte tamaños de `xbps-query` ("1234", "12MB", "3.5 KiB", "7M")
+    a bytes. xbps humaniza con base 1024 aunque escriba KB/MB/GB."""
+    match = re.search(
+        r"([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KiB|K|MB|MiB|M|GB|GiB|G)?\b", value or "", re.I)
     if not match:
         return 0
     number = float(match.group(1))
     unit = (match.group(2) or "B").lower()
     factor = {
-        "b": 1, "kb": 1000, "kib": 1024,
-        "mb": 1000 ** 2, "mib": 1024 ** 2,
-        "gb": 1000 ** 3, "gib": 1024 ** 3,
+        "b": 1,
+        "k": 1024, "kb": 1024, "kib": 1024,
+        "m": 1024 ** 2, "mb": 1024 ** 2, "mib": 1024 ** 2,
+        "g": 1024 ** 3, "gb": 1024 ** 3, "gib": 1024 ** 3,
     }.get(unit, 1)
     return int(number * factor)
 
 
 # Parsing
 
+def _parse_fields(output: str) -> dict[str, str]:
+    """Parsea la salida `clave: valor` de `xbps-query -S`. Las líneas con
+    sangría (run_depends, long_desc…) continúan el valor de la clave previa."""
+    fields: dict[str, str] = {}
+    key = ""
+    for line in (output or "").splitlines():
+        if not line.strip():
+            continue
+        if line[0] in " \t" and key:
+            fields[key] = f"{fields[key]} {line.strip()}".strip()
+        elif ":" in line:
+            k, _, v = line.partition(":")
+            key = k.strip().lower()
+            fields[key] = v.strip()
+    return fields
+
+
 def _parse_xbps_show(output: str, pkg_name: str) -> Optional[Package]:
     """Parse `xbps-query -S <pkg>` output into a Package."""
-    fields: dict[str, str] = {}
-    for line in output.splitlines():
-        if ":" in line:
-            k, _, v = line.partition(":")
-            fields[k.strip().lower()] = v.strip()
+    return _package_from_fields(_parse_fields(output), pkg_name)
 
+
+def _package_from_fields(fields: dict[str, str], pkg_name: str) -> Optional[Package]:
     if not fields:
         return None
 
@@ -163,13 +184,15 @@ def _parse_xbps_show(output: str, pkg_name: str) -> Optional[Package]:
     maintainer = fields.get("maintainer", "")
     architecture = fields.get("architecture", fields.get("arch", ""))
 
-    size_str = fields.get("download_size", fields.get("size", "0"))
+    # `filename-size` es el tamaño del .xbps en el repositorio (= descarga).
+    size_str = (fields.get("filename-size") or fields.get("download_size")
+                or fields.get("size") or "0")
     disk_size_str = fields.get("installed_size", "0")
     size_bytes = _parse_size_bytes(size_str)
     disk_size_bytes = _parse_size_bytes(disk_size_str)
 
     raw_deps = fields.get("run_depends", fields.get("dependencies", ""))
-    dependencies = [item for item in re.split(r"\s+", raw_deps) if item]
+    dependencies = [item for item in re.split(r"[\s,]+", raw_deps) if item]
 
     return Package(
         id=f"xbps:{name}",
@@ -388,17 +411,133 @@ def iter_search(query: str, limit: int = 5000, should_stop=None):
         return
 
 
+def _query_fields(args: List[str]) -> dict[str, str]:
+    try:
+        r = subprocess.run(
+            [_XBPS_QUERY, *args],
+            capture_output=True, text=True, timeout=10,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception:
+        return {}
+    return _parse_fields(r.stdout) if r.returncode == 0 else {}
+
+
+def _query_dependencies(pkg_name: str, repo: bool) -> List[str]:
+    """Dependencias directas (`xbps-query [-R] -x`), una por línea."""
+    cmd = [_XBPS_QUERY] + (["-R"] if repo else []) + ["-x", pkg_name]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL)
+    except Exception:
+        return []
+    if r.returncode != 0:
+        return []
+    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+
+_PKGVER_SUFFIX = re.compile(r"-[^-]*_\d+$")
+_DEP_OPERATOR = re.compile(r"[<>=]")
+
+
+def _base_name(token: str) -> str:
+    """Normaliza `foo-1.0_1` o `foo>=1.0_1` a `foo`."""
+    token = token.strip()
+    if _DEP_OPERATOR.search(token):
+        return _DEP_OPERATOR.split(token, 1)[0]
+    return _PKGVER_SUFFIX.sub("", token)
+
+
+def _load_pkgdb() -> dict:
+    """Paquetes instalados leídos de la base de xbps en una sola pasada:
+    {nombre: (instalado_automáticamente, dependencias, provee)}."""
+    files = sorted(glob.glob("/var/db/xbps/pkgdb-*.plist"))
+    if not files:
+        return {}
+    try:
+        with open(files[-1], "rb") as fh:
+            raw = plistlib.load(fh)
+    except Exception:
+        return {}
+    return {
+        name: (
+            bool(info.get("automatic-install")),
+            [_base_name(d) for d in info.get("run_depends") or []],
+            [_base_name(d) for d in info.get("provides") or []],
+        )
+        for name, info in raw.items()
+        if isinstance(info, dict) and "pkgver" in info
+    }
+
+
+def removal_plan(pkg_name: str) -> dict:
+    """Qué más se quitaría junto con `pkg_name`.
+
+    dependents: paquetes instalados que dependen de él (xbps los quita
+    también). orphans: dependencias automáticas que, tras la eliminación,
+    ningún otro paquete necesita.
+    """
+    db = _load_pkgdb()
+    plan = {"dependents": [], "orphans": []}
+    if pkg_name not in db:
+        return plan
+
+    providers: dict[str, list[str]] = {}
+    for name, (_, _, provides) in db.items():
+        for virtual in provides:
+            providers.setdefault(virtual, []).append(name)
+
+    deps: dict[str, set] = {}
+    revdeps: dict[str, set] = {n: set() for n in db}
+    for name, (_, run_deps, _) in db.items():
+        deps[name] = {t for d in run_deps
+                      for t in ([d] if d in db else providers.get(d, ()))
+                      if t != name}
+        for t in deps[name]:
+            revdeps[t].add(name)
+
+    removal, pending = {pkg_name}, [pkg_name]
+    while pending:
+        for r in revdeps[pending.pop()] - removal:
+            removal.add(r)
+            pending.append(r)
+    plan["dependents"] = sorted(removal - {pkg_name})
+
+    orphans: set = set()
+    changed = True
+    while changed:
+        changed = False
+        for dep in {d for n in removal for d in deps[n]} - removal:
+            if db[dep][0] and revdeps[dep] <= removal:
+                removal.add(dep)
+                orphans.add(dep)
+                changed = True
+    plan["orphans"] = sorted(orphans)
+    return plan
+
+
 def get_details(pkg_name: str) -> Optional[Package]:
-    """Fetch full details for a single XBPS package."""
+    """Fetch full details for a single XBPS package.
+
+    Combina la ficha del repositorio (`-R -S`: tamaño de descarga, licencia,
+    mantenedor, web) con la del paquete instalado (`-S`: tamaño en disco real)
+    para que funcione igual con paquetes instalados y sin instalar."""
     if not _XBPS_QUERY:
         return None
     try:
-        result = subprocess.run(
-            [_XBPS_QUERY, "-S", pkg_name],
-            capture_output=True, text=True, timeout=10,
-        )
-        pkg = _parse_xbps_show(result.stdout, pkg_name)
+        repo_fields = _query_fields(["-R", "-S", pkg_name])
+        local_fields = _query_fields(["-S", pkg_name])
+        fields = dict(repo_fields)
+        for key, value in local_fields.items():
+            if value and (key not in fields or not fields[key]):
+                fields[key] = value
+        if local_fields.get("installed_size"):
+            fields["installed_size"] = local_fields["installed_size"]
+        pkg = _package_from_fields(fields, pkg_name)
         if pkg:
+            if not pkg.dependencies:
+                pkg.dependencies = (_query_dependencies(pkg_name, repo=bool(repo_fields))
+                                    or _query_dependencies(pkg_name, repo=not repo_fields))
             pkg.status = _check_installed(pkg_name)
         return pkg
     except Exception:
@@ -768,14 +907,21 @@ def get_updates() -> List[dict]:
             import platform as _pf
             arch = _pf.machine()
 
+        # Columnas de `xbps-install -un`:
+        #   pkgver acción arch repositorio tamaño-instalado tamaño-descarga
+        # (bytes). Si la salida no las trae quedan en 0 (se muestra vacío).
+        install_size = download_size = 0
+        if len(parts) >= 6 and parts[-1].isdigit() and parts[-2].isdigit():
+            install_size, download_size = int(parts[-2]), int(parts[-1])
+
         updates.append({
             "name":            name,
             "current_version": cur_ver,
             "new_version":     new_ver,
             "type":            "xbps",
             "arch":            arch,
-            "download_size":   0,
-            "install_size":    0,
+            "download_size":   download_size,
+            "install_size":    install_size,
             "repo":            "CuerdOS",
             "icon_name":       _guess_icon(name),
         })

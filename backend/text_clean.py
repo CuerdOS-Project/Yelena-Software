@@ -32,7 +32,7 @@ def clean_description(text: str) -> str:
     text = _ANSI_RE.sub("", text).replace("\r", "")
     if "<" in text:
         text = _BR_RE.sub("\n", text)
-        text = _LI_RE.sub("• ", text)
+        text = _LI_RE.sub("\n", text)
         text = _TAG_RE.sub("", text)
     text = html.unescape(text)
 

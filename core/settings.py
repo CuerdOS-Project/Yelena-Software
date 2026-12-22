@@ -33,7 +33,7 @@ def _system_defaults() -> dict:
         "nav_scale":                "1",
         "nav_align":                "center",
         "nav_menu":                 "false",
-        # Estilo de tienda: "", "discover", "gnome" o "cosmic" (ver core/layout.py).
+        # Estilo de tienda: "", "discover", "gnome", "cosmic", "ubuntu" o "yelena" (ver core/layout.py).
         "nav_style":                "",
         "nav_order":                "",
         "cat_nav_mode":             "home",

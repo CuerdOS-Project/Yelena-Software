@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import os
 import subprocess
 from typing import Iterator, List, Optional
 from urllib.request import urlopen, Request
@@ -344,6 +345,72 @@ def get_details(app_id: str) -> Optional[Package]:
     except Exception as e:
         _logger.debug("Could not get Flatpak details for %s: %s", app_id, e)
         return None
+
+
+def _parse_flatpak_size(value: str) -> int:
+    """"24.5 MB" / "1,2 kB" / "< 1 kB" → bytes (flatpak usa unidades SI)."""
+    import re
+    m = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*(bytes?|B|kB|KB|MB|GB|TB)?",
+                  (value or "").replace("\u00a0", " ").replace("\u202f", " "), re.I)
+    if not m:
+        return 0
+    number = float(m.group(1).replace(",", "."))
+    unit = (m.group(2) or "B").lower()
+    factor = {"b": 1, "byte": 1, "bytes": 1, "kb": 1000, "mb": 1000 ** 2,
+              "gb": 1000 ** 3, "tb": 1000 ** 4}.get(unit, 1)
+    return int(number * factor)
+
+
+def get_extra_info(app_id: str) -> dict:
+    """Tamaños (descarga / en disco) y licencia de una app Flatpak, instalada
+    o no, sin bloquear mucho: `flatpak info` y, si no está instalada,
+    `flatpak remote-info <remoto> <app>`."""
+    if not _FLATPAK:
+        return {}
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+
+    def _run(args):
+        try:
+            r = subprocess.run([_FLATPAK, *args], capture_output=True, text=True,
+                               timeout=15, env=env, stdin=subprocess.DEVNULL)
+        except Exception:
+            return {}
+        if r.returncode != 0:
+            return {}
+        out = {}
+        for line in r.stdout.splitlines():
+            if ":" in line:
+                k, _, v = line.partition(":")
+                out[k.strip().lower()] = v.strip()
+        return out
+
+    info = _run(["info", app_id])
+    remote_info = {}
+    if not info or "download" not in info:
+        try:
+            r = subprocess.run([_FLATPAK, "remotes", "--columns=name"],
+                               capture_output=True, text=True, timeout=10,
+                               env=env, stdin=subprocess.DEVNULL)
+            remotes = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        except Exception:
+            remotes = []
+        origin = info.get("origin", "")
+        for remote in ([origin] if origin else []) + [x for x in remotes if x != origin]:
+            remote_info = _run(["remote-info", remote, app_id])
+            if remote_info:
+                break
+
+    out = {}
+    download = remote_info.get("download") or info.get("download")
+    installed = info.get("installed") or remote_info.get("installed")
+    if download:
+        out["size_bytes"] = _parse_flatpak_size(download)
+    if installed:
+        out["disk_size_bytes"] = _parse_flatpak_size(installed)
+    lic = info.get("license") or remote_info.get("license")
+    if lic:
+        out["license"] = lic
+    return out
 
 
 def list_installed() -> List[Package]:

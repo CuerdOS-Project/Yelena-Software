@@ -428,7 +428,7 @@ class InstalledPage(QWidget):
         self._source_seg.setVisible(len(self._source_modes) > 1)
         bar_lay.addWidget(self._source_seg)
 
-        # Modo Phosh (menú compacto): en vez de segmentos, un desplegable.
+        # En navegación compacta, usar un desplegable en vez de segmentos.
         from .pkg_icons import source_key_icon
         self._source_dd = QComboBox()
         self._source_dd.setObjectName("installedSourceDropdown")
@@ -748,7 +748,7 @@ class InstalledPage(QWidget):
         """Filtros de fuente según espacio y modo.
 
         Normal: segmentos con icono + texto (+ contador). Sin sitio: icono +
-        solo contador. Modo Phosh: un desplegable, que también se reduce a
+        solo contador. Menú compacto: un desplegable, que también se reduce a
         icono + contador cuando falta espacio."""
         seg = getattr(self, "_source_seg", None)
         dd = getattr(self, "_source_dd", None)
@@ -756,9 +756,9 @@ class InstalledPage(QWidget):
         if seg is None or dd is None or bar is None:
             return
         multi = len(self._source_modes) > 1
-        phosh = app_settings.get_bool("nav_menu")
-        seg.setVisible(multi and not phosh)
-        dd.setVisible(multi and phosh)
+        compact_menu = app_settings.get_bool("nav_menu")
+        seg.setVisible(multi and not compact_menu)
+        dd.setVisible(multi and compact_menu)
         if not multi:
             return
         lay = bar.layout()
@@ -775,7 +775,7 @@ class InstalledPage(QWidget):
         counts = getattr(self, "_source_counts", {})
         full = {k: (f"{self._source_names[k]} ({counts[k]})" if k in counts
                     else self._source_names[k]) for k in self._source_modes}
-        if phosh:
+        if compact_menu:
             fm = dd.fontMetrics()
             full_w = max(fm.horizontalAdvance(t) for t in full.values()) + 18 + 44
             compact = full_w > avail
@@ -786,10 +786,6 @@ class InstalledPage(QWidget):
             dd.setIconSize(QSize(20, 20) if compact else QSize(16, 16))
         else:
             seg.set_compact(seg.full_width() > avail)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._update_source_compact()
 
     def show_search(self) -> None:
         self._local_search.setVisible(True)
@@ -914,25 +910,19 @@ class InstalledPage(QWidget):
             animate_grid_reflow(self._grid_container)
 
     def _confirm_and_remove(self, pkg: Package, widget) -> None:
-        if app_settings.get_bool("confirm_before_remove"):
-            reply = QMessageBox.warning(
-                self,
-                tr("remove"),
-                tr("confirm_remove_message", name=pkg.name),
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply != QMessageBox.Yes:
-                # Restaurar el botón de la fila/tarjeta, ya que se había
-                # deshabilitado de forma optimista al pulsar "Quitar"
-                try:
-                    widget._remove_btn.setEnabled(True)
-                    widget._remove_btn.setText(tr("remove"))
-                except Exception:
-                    pass
-                return
+        from .remove_confirm import confirm_removal
+        extra = confirm_removal(self, pkg)
+        if extra is None:
+            # Restaurar el botón de la fila/tarjeta, ya que se había
+            # deshabilitado de forma optimista al pulsar "Quitar"
+            try:
+                widget._remove_btn.setEnabled(True)
+                widget._remove_btn.setText(tr("remove"))
+            except Exception:
+                pass
+            return
         self._removing.add(_pkg_key(pkg))
-        self._tm.submit(pkg, TaskType.REMOVE)
+        self._tm.submit(pkg, TaskType.REMOVE, extra)
 
     def _reconcile_rows(self):
         """Ya no se crean widgets por paquete (lista virtualizada). Solo se
@@ -1041,6 +1031,7 @@ class InstalledPage(QWidget):
         todavía se estén creando tarjetas (ahí ya se revela solo al
         terminar, ver _process_create_queue)."""
         super().showEvent(event)
+        self._update_source_compact()
         self._update_list_width()
         self._apply_filter()
 

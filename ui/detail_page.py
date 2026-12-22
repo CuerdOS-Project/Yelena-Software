@@ -5,8 +5,8 @@ from __future__ import annotations
 import html
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import Qt, Signal, Slot, QThread, QSize
-from PySide6.QtGui import QColor, QFont, QTextCursor, QTextBlockFormat, QPixmap
+from PySide6.QtCore import Qt, Signal, Slot, QThread, QSize, QTimer
+from PySide6.QtGui import QFont, QIcon, QTextCursor, QTextBlockFormat, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QScrollArea, QFrame, QSizePolicy, QTextBrowser, QComboBox, QPushButton,
@@ -16,7 +16,7 @@ from core.i18n import tr, tr_category
 from backend.models import Package, PackageSource, PackageStatus, TaskType
 from backend.task_manager import TaskManager
 from .icon_widget import AppIconWidget
-from .native_widgets import BadgeLabel, InstallButton, RemoveButton, UpdateButton, BackButton
+from .native_widgets import BadgeLabel, InstallButton, RemoveButton, UpdateButton, BackButton, fade_in
 from .theme import TintedLabel, semantic_color
 from .task_status import (
     PACKAGE_TASK_TYPES, ElideLabel, active_task_for, apply_progress,
@@ -142,6 +142,46 @@ class _AMMetaWorker(QThread):
         self.resolved.emit(self._pkg_id, data)
 
 
+class _PkgDetailsWorker(QThread):
+    """Completa la ficha de un paquete XBPS/Flatpak (tamaños, licencia,
+    mantenedor, web, dependencias) sin bloquear la interfaz."""
+
+    resolved = Signal(str, dict)
+
+    def __init__(self, pkg_id: str, source: str, name: str, parent=None):
+        super().__init__(parent)
+        self._pkg_id = pkg_id
+        self._source = source
+        self._name = name
+
+    def run(self):
+        data: dict = {}
+        try:
+            if self._source == PackageSource.XBPS.value:
+                # Siempre el backend nativo: lee el repositorio y el paquete
+                # instalado, y trae mantenedor/licencia/web aunque el motor
+                # activo (FPM) no los exponga.
+                from backend import xbps_backend
+                det = xbps_backend.get_details(self._name)
+                if det:
+                    data = {
+                        "size_bytes": det.size_bytes,
+                        "disk_size_bytes": det.disk_size_bytes,
+                        "license": det.license,
+                        "developer": det.developer,
+                        "website": det.website,
+                        "dependencies": list(det.dependencies or []),
+                        "architecture": det.architecture,
+                        "repository": det.repository,
+                    }
+            elif self._source == PackageSource.FLATPAK.value:
+                from backend import flatpak_backend
+                data = flatpak_backend.get_extra_info(self._name) or {}
+        except Exception:
+            data = {}
+        self.resolved.emit(self._pkg_id, data)
+
+
 class _ScreenshotWorker(QThread):
     """Descarga capturas en segundo plano y limita tamaño/tiempo por imagen."""
 
@@ -185,7 +225,9 @@ class AppDetailPage(QWidget):
         self._package: Package | None = None
         self._switching_source = False
         self._meta_looked_up: set[str] = set()
-        self._meta_workers: list[_AMMetaWorker] = []
+        self._meta_workers: list[QThread] = []
+        self._details_looked_up: set[str] = set()
+        self._details_pending: set[str] = set()
         self._screenshot_workers: list[_ScreenshotWorker] = []
         self._screenshot_tiles: dict[str, QLabel] = {}
         self._screenshot_package_id: str | None = None
@@ -200,6 +242,22 @@ class AppDetailPage(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         root.addWidget(scroll)
+        self._scroll = scroll
+
+        # Pantalla "Cargando…" breve: la ficha aparece con un fundido en
+        # lugar de pintarse de golpe.
+        self._loading_lbl = QLabel(tr("loading"))
+        self._loading_lbl.setObjectName("loadingTitle")
+        self._loading_lbl.setAlignment(Qt.AlignCenter)
+        self._loading_lbl.hide()
+        root.addWidget(self._loading_lbl, stretch=1)
+        self._loading_dots = 0
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setInterval(260)
+        self._loading_timer.timeout.connect(self._tick_loading)
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.timeout.connect(self._reveal_content)
 
         content = QWidget()
         content.setObjectName("detailPage")
@@ -215,6 +273,8 @@ class AppDetailPage(QWidget):
         back_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         back_btn.clicked.connect(self.go_back)
         self._content_layout.addWidget(back_btn, alignment=Qt.AlignLeft)
+        self._back_btn = back_btn
+        self.refresh_back_button()
 
         # Cabecera: icono grande + nombre, desarrollador y categoría
         hero = QHBoxLayout()
@@ -305,6 +365,13 @@ class AppDetailPage(QWidget):
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self._on_update)
         actions.addWidget(self._update_btn)
+
+        self._edit_btn = UpdateButton(tr("wiz_edit_btn"))
+        self._edit_btn.setIcon(QIcon.fromTheme("document-edit", QIcon.fromTheme("edit-rename")))
+        self._edit_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self._edit_btn.setVisible(False)
+        self._edit_btn.clicked.connect(self._on_edit_appimage)
+        actions.addWidget(self._edit_btn)
 
         self._remove_btn = RemoveButton(tr("remove"))
         self._remove_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
@@ -431,7 +498,39 @@ class AppDetailPage(QWidget):
 
     # Public
 
+    def refresh_back_button(self) -> None:
+        """En la disposición Yelena el botón Volver vive en la barra superior."""
+        import core.layout as nav_layout
+        btn = getattr(self, "_back_btn", None)
+        if btn is not None:
+            btn.setVisible(not nav_layout.back_in_header())
+
+    def _tick_loading(self) -> None:
+        self._loading_dots = (self._loading_dots + 1) % 4
+        self._loading_lbl.setText(tr("loading").rstrip("….") + "." * self._loading_dots
+                                  if self._loading_dots else tr("loading").rstrip("….") )
+
+    def _reveal_content(self) -> None:
+        self._loading_timer.stop()
+        self._loading_lbl.hide()
+        self._scroll.show()
+        self._scroll.verticalScrollBar().setValue(0)
+        fade_in(self._scroll, 260)
+
     def load_package(self, pkg: Package):
+        """Muestra "Cargando…" un instante y revela la ficha con fundido."""
+        self._reveal_timer.stop()
+        self._scroll.hide()
+        self._loading_dots = 0
+        self._loading_lbl.setText(tr("loading"))
+        self._loading_lbl.show()
+        self._loading_timer.start()
+        try:
+            self._load_package_impl(pkg)
+        finally:
+            self._reveal_timer.start(320)
+
+    def _load_package_impl(self, pkg: Package):
         self._package = pkg
 
         variants = []
@@ -516,6 +615,13 @@ class AppDetailPage(QWidget):
 
         self._prepare_screenshots(pkg)
 
+        self._rebuild_meta_and_deps(pkg)
+
+        self._start_am_meta_lookup(pkg)
+        self._start_details_lookup(pkg)
+
+    def _rebuild_meta_and_deps(self, pkg: Package, keep_deps_open: bool = False) -> None:
+        deps_open = keep_deps_open and self._dependencies_browser.isVisible()
         # Clear and rebuild metadata rows
         while self._meta_container.count():
             item = self._meta_container.takeAt(0)
@@ -530,18 +636,77 @@ class AppDetailPage(QWidget):
             self._meta_container.addWidget(_meta_row(tr("meta_repository"), pkg.repository))
         if pkg.appstream_id:
             self._meta_container.addWidget(_meta_row(tr("meta_app_id"), pkg.appstream_id))
+        if pkg.developer:
+            label = tr("meta_maintainer") if pkg.source == PackageSource.XBPS else tr("meta_developer")
+            self._meta_container.addWidget(_meta_row(label, pkg.developer))
+        if pkg.license:
+            self._meta_container.addWidget(_meta_row(tr("meta_license"), pkg.license))
 
         dependencies = list(getattr(pkg, "dependencies", []) or [])
-        self._dependencies_button.setText(
-            tr("details_view_dependencies_count", count=len(dependencies)) if dependencies
-            else tr("details_view_dependencies")
-        )
         self._dependencies_browser.setPlainText(
             "\n".join(dependencies) if dependencies else tr("details_no_dependencies")
         )
-        self._dependencies_browser.setVisible(False)
+        self._dependencies_browser.setVisible(deps_open)
+        self._dependencies_button.setText(self._deps_button_text(len(dependencies), deps_open))
 
-        self._start_am_meta_lookup(pkg)
+    @staticmethod
+    def _deps_button_text(count: int, visible: bool) -> str:
+        if visible:
+            return (tr("details_hide_dependencies_count", count=count) if count
+                    else tr("details_hide_dependencies"))
+        return (tr("details_view_dependencies_count", count=count) if count
+                else tr("details_view_dependencies"))
+
+    # Ficha ampliada: tamaños, licencia, mantenedor, web y dependencias
+
+    def _start_details_lookup(self, pkg: Package) -> None:
+        if pkg.source not in (PackageSource.XBPS, PackageSource.FLATPAK):
+            return
+        needs = (
+            pkg.size_bytes <= 0 or pkg.disk_size_bytes <= 0 or not pkg.license
+            or not pkg.developer or not pkg.website
+            or (pkg.source == PackageSource.XBPS and not pkg.dependencies)
+        )
+        if not needs or pkg.id in self._details_looked_up:
+            return
+        self._details_looked_up.add(pkg.id)
+        self._details_pending.add(pkg.id)
+        name = pkg.appstream_id if pkg.source == PackageSource.FLATPAK else (pkg.pkgname or pkg.name)
+        worker = _PkgDetailsWorker(pkg.id, pkg.source.value, name, parent=self)
+        self._meta_workers.append(worker)
+        worker.resolved.connect(self._on_details)
+        worker.finished.connect(lambda w=worker: self._meta_workers.remove(w)
+                                if w in self._meta_workers else None)
+        worker.start()
+        self._rebuild_stats(pkg)   # muestra "…" mientras llega el tamaño en disco
+
+    @Slot(str, dict)
+    def _on_details(self, pkg_id: str, data: dict) -> None:
+        self._details_pending.discard(pkg_id)
+        pkg = self._package
+        if pkg is None or pkg.id != pkg_id:
+            return
+        if data:
+            download = int(data.get("size_bytes") or 0)
+            disk = int(data.get("disk_size_bytes") or 0)
+            if pkg.disk_size_bytes <= 0:
+                if disk > 0:
+                    pkg.disk_size_bytes = disk
+                elif pkg.is_installed and pkg.size_bytes > 0 and download > 0:
+                    # En la lista de instalados size_bytes era el tamaño en disco.
+                    pkg.disk_size_bytes = pkg.size_bytes
+            if download > 0:
+                pkg.size_bytes = download
+            for attr in ("license", "developer", "website", "architecture", "repository"):
+                if data.get(attr) and not getattr(pkg, attr):
+                    setattr(pkg, attr, str(data[attr]))
+            if data.get("dependencies") and not pkg.dependencies:
+                pkg.dependencies = list(data["dependencies"])
+            self._developer_lbl.setText(pkg.developer or "")
+            self._developer_lbl.setVisible(bool(pkg.developer))
+        self._rebuild_stats(pkg)
+        self._rebuild_meta_and_deps(pkg, keep_deps_open=True)
+        self._refresh_buttons()
 
     def _rebuild_stats(self, pkg: Package) -> None:
         while self._stats_row.count():
@@ -551,7 +716,11 @@ class AppDetailPage(QWidget):
         entries = []
         if pkg.size_bytes > 0:
             entries.append((tr("details_download_size"), pkg.size_str))
-        if pkg.is_installed and pkg.disk_size_str:
+        if pkg.disk_size_bytes > 0 or (pkg.is_installed and pkg.size_bytes > 0):
+            entries.append((tr("details_disk_size"), pkg.disk_size_str))
+        elif pkg.id in self._details_pending:
+            entries.append((tr("details_disk_size"), "…"))
+        elif pkg.is_installed:
             entries.append((tr("details_disk_size"), pkg.disk_size_str))
         if pkg.license:
             entries.append((tr("meta_license"), pkg.license))
@@ -777,6 +946,9 @@ class AppDetailPage(QWidget):
         self._remove_btn.setVisible(installed and not busy)
         self._remove_btn.setEnabled(True)
         self._remove_btn.setText(tr("remove"))
+        is_local_appimage = is_appimage and not is_am_fusion
+        self._edit_btn.setVisible(installed and is_local_appimage and not busy)
+        self._edit_btn.setText(tr("wiz_edit_btn"))
         self._update_btn.setVisible(show_update and not busy)
         self._update_btn.setEnabled(True)
         self._update_btn.setText(tr("update"))
@@ -803,19 +975,11 @@ class AppDetailPage(QWidget):
     def _on_remove(self):
         if not self._package:
             return
-        import core.settings as app_settings
-        if app_settings.get_bool("confirm_before_remove"):
-            from PySide6.QtWidgets import QMessageBox
-            reply = QMessageBox.warning(
-                self,
-                tr("remove"),
-                tr("confirm_remove_message", name=self._package.name),
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply != QMessageBox.Yes:
-                return
-        self._tm.submit(self._package, TaskType.REMOVE)
+        from .remove_confirm import confirm_removal
+        extra = confirm_removal(self, self._package)
+        if extra is None:
+            return
+        self._tm.submit(self._package, TaskType.REMOVE, extra)
 
     def _on_update(self):
         if not self._package:
@@ -825,6 +989,15 @@ class AppDetailPage(QWidget):
                 self._on_update_appimage()
             return
         self._tm.submit(self._package, TaskType.UPDATE)
+
+    def _on_edit_appimage(self):
+        """Edita un AppImage local ya instalado con el mismo asistente de
+        instalación (datos, categoría, ícono y formatos)."""
+        if not self._package:
+            return
+        from .appimage_wizard import run_appimage_install_wizard
+        run_appimage_install_wizard(self, self._tm, edit_pkg=self._package,
+                                    on_done=self._refresh_buttons)
 
     def _on_update_appimage(self):
         """Actualiza un AppImage ya instalado: pide el archivo .AppImage

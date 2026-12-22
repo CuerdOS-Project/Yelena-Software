@@ -4,7 +4,7 @@ KEYS = ("nav_position", "nav_labels", "nav_align", "cat_nav_mode", "cat_bar_icon
         "nav_menu", "nav_style")
 BOOL_KEYS = ("nav_labels", "nav_menu")
 
-PRESET_ORDER = ("classic", "compact", "sidebar", "phosh", "discover", "gnome", "cosmic", "ubuntu")
+PRESET_ORDER = ("classic", "compact", "sidebar", "discover", "gnome", "cosmic", "ubuntu", "yelena")
 
 PRESETS = {
     "classic": {"nav_position": "top", "nav_labels": True, "nav_align": "center",
@@ -16,9 +16,6 @@ PRESETS = {
     "sidebar": {"nav_position": "left", "nav_labels": True, "nav_align": "center",
                 "cat_nav_mode": "nav", "cat_bar_icons": "off", "nav_menu": False,
                 "nav_style": ""},
-    "phosh": {"nav_position": "top", "nav_labels": False, "nav_align": "center",
-              "cat_nav_mode": "bottom", "cat_bar_icons": "auto", "nav_menu": True,
-              "nav_style": ""},
     # Estilos que imitan tiendas de aplicaciones conocidas.
     # KDE Discover: barra lateral con buscador arriba, Ajustes/Acerca de
     # junto a las páginas y las categorías debajo.
@@ -40,12 +37,25 @@ PRESETS = {
     "ubuntu": {"nav_position": "left", "nav_labels": True, "nav_align": "center",
                "cat_nav_mode": "nav", "cat_bar_icons": "off", "nav_menu": False,
                "nav_style": "ubuntu"},
+    # Yelena: barra general arriba (con botón Volver a la izquierda) y las
+    # categorías como una columna de iconos a la izquierda del inicio.
+    "yelena": {"nav_position": "top", "nav_labels": True, "nav_align": "center",
+               "cat_nav_mode": "side", "cat_bar_icons": "off", "nav_menu": False,
+               "nav_style": "yelena"},
 }
+
+
+def back_in_header() -> bool:
+    """El botón Volver vive en la barra superior en todas las disposiciones,
+    así que las páginas no dibujan el suyo."""
+    return True
 
 
 def current() -> dict:
     cur = {k: app_settings.get_bool(k) if k in BOOL_KEYS else app_settings.get(k)
            for k in KEYS}
+    if cur["nav_style"] == "phosh":
+        cur.update(PRESETS["classic"])
     if cur["nav_align"] == "right":
         cur["nav_align"] = "left"
     return cur

@@ -49,12 +49,21 @@ CREATE TABLE IF NOT EXISTS pending_updates (
     tier         INTEGER NOT NULL DEFAULT 2,   -- orden de instalación (ver TIER_*)
     status       TEXT    NOT NULL DEFAULT 'pending',  -- ver STATUS_*
     error        TEXT    DEFAULT '',
+    download_size INTEGER NOT NULL DEFAULT 0,   -- bytes a descargar (0 = desconocido)
+    install_size  INTEGER NOT NULL DEFAULT 0,   -- bytes en disco tras instalar
     first_seen   TEXT    NOT NULL,   -- ISO-8601 UTC
     last_seen    TEXT    NOT NULL    -- ISO-8601 UTC
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_pending ON pending_updates (name, manager);
 """
+
+
+def _as_bytes(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _compute_tier(name: str, manager: str) -> int:
@@ -124,6 +133,12 @@ class UpdatesDB:
                 "ALTER TABLE pending_updates ADD COLUMN error TEXT DEFAULT ''"
             )
             logger.info("UpdatesDB: migrated — added 'error' column")
+        for col in ("download_size", "install_size"):
+            if col not in cols:
+                conn.execute(
+                    f"ALTER TABLE pending_updates ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                )
+                logger.info("UpdatesDB: migrated — added '%s' column", col)
 
     def _init_db(self) -> None:
         try:
@@ -196,13 +211,16 @@ class UpdatesDB:
                             conn.execute(
                                 """
                                 INSERT INTO pending_updates
-                                    (name, cur_version, new_version, arch, manager, tier, status, error, first_seen, last_seen)
-                                VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
+                                    (name, cur_version, new_version, arch, manager, tier, status, error,
+                                     download_size, install_size, first_seen, last_seen)
+                                VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?)
                                 ON CONFLICT(name, manager) DO UPDATE SET
                                     cur_version = excluded.cur_version,
                                     new_version = excluded.new_version,
                                     arch        = excluded.arch,
                                     tier        = excluded.tier,
+                                    download_size = excluded.download_size,
+                                    install_size  = excluded.install_size,
                                     status      = 'pending',
                                     error       = '',
                                     last_seen   = excluded.last_seen
@@ -214,6 +232,8 @@ class UpdatesDB:
                                     p.get('arch', ''),
                                     mgr,
                                     _compute_tier(name, mgr),
+                                    _as_bytes(p.get('download_size')),
+                                    _as_bytes(p.get('install_size')),
                                     now,
                                     now,
                                 ),
@@ -235,7 +255,7 @@ class UpdatesDB:
                 conn = self._connect()
                 rows = conn.execute(
                     "SELECT name, cur_version, new_version, arch, manager, "
-                    "tier, status, error, first_seen "
+                    "tier, status, error, download_size, install_size, first_seen "
                     "FROM pending_updates ORDER BY tier ASC, manager, name"
                 ).fetchall()
                 conn.close()
@@ -250,6 +270,8 @@ class UpdatesDB:
                         'tier':            r['tier'],
                         'status':          r['status'],
                         'error':           r['error'] or '',
+                        'download_size':   r['download_size'] or 0,
+                        'install_size':    r['install_size'] or 0,
                     }
                     for r in rows
                 ]

@@ -9,9 +9,9 @@ from typing import List, Dict
 
 from PySide6.QtCore import Qt, Signal, QThread, Slot, QTimer, QEvent, QSize
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QFrame, QSizePolicy, QPushButton,
-    QComboBox, QMessageBox, QToolButton, QProgressBar, QMenu,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
+    QSizePolicy, QComboBox, QMessageBox,
+    QToolButton, QProgressBar, QMenu,
 )
 
 from backend.models import Package, PackageSource, PackageStatus, TaskType
@@ -26,16 +26,14 @@ from .app_grid import (
 )
 from .radar_widget import RadarView
 from PySide6.QtGui import QPalette, QActionGroup
-from .theme import Surface
 from .task_status import (
     ElideLabel, PACKAGE_TASK_TYPES, apply_progress, make_progress_bar,
     package_key, technical_name,
     status_line as task_status_line, verb as task_verb,
 )
 from .native_widgets import (
-    BadgeLabel, CardFrame, MultilineElideLabel, CompactInstallButton,
-    SlidingLoadingBar, SmoothScrollArea, symbolic_icon, highlight_html,
-    attach_hover_lift,
+    CardFrame, CompactInstallButton, SlidingLoadingBar, SmoothScrollArea,
+    symbolic_icon, highlight_html, attach_hover_lift,
 )
 
 # El backend puede devolver muchos paquetes, pero no tiene sentido crear miles

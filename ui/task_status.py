@@ -69,13 +69,13 @@ def verb(task: Task) -> str:
 
 
 def status_line(task: Task) -> str:
-    """«Instalando… · <última línea del backend>» o «En cola»."""
+    """«Instalando…, <última línea del backend>» o «En cola»."""
     if task.state == TaskState.PENDING:
         return tr("task_waiting_update" if op_gate.updates_active else "task_queued_sub")
     text = verb(task)
     detail = clean_status(task.status_text)
     if detail:
-        text += f" · {detail}"
+        text += f", {detail}"
     return text
 
 

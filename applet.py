@@ -28,8 +28,7 @@ from PySide6.QtCore import QLocale, QObject, QSize, QTimer, QTime, Signal, Slot
 from PySide6.QtGui import QAction, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
-    QMenu, QMessageBox, QPushButton, QSystemTrayIcon, QTimeEdit, QVBoxLayout,
-    QWidget,
+    QMenu, QPushButton, QSystemTrayIcon, QTimeEdit, QVBoxLayout, QWidget,
 )
 
 try:

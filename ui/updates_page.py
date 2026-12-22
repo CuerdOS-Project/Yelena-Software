@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QProgressBar, QTextEdit, QFrame, QMessageBox, QDialog,
-    QStyle, QStackedWidget, QScrollArea, QToolButton, QMenu, QSizePolicy,
+    QStackedWidget, QScrollArea, QToolButton, QMenu, QSizePolicy,
 )
 
 from core.i18n import tr
@@ -47,8 +47,8 @@ from backend.update_groups import (
     update_package_group as _update_package_group,
 )
 from backend import xbps_error_handler as _xbps_err
-from .native_widgets import AlertBanner, symbolic_icon, themed_icon
-from .theme import Surface, blend, mark_terminal, mono_font, scaled_font, semantic_color, set_text_color
+from .native_widgets import AlertBanner, symbolic_icon
+from .theme import blend, mark_terminal, scaled_font, semantic_color, set_text_color
 from .chibi_widget import ChibiImage
 from .updating_overlay import UpdatingOverlay
 from .radar_widget import RadarView
@@ -222,6 +222,15 @@ class UpdateRow(QFrame):
         ver_lbl.setObjectName("sectionSub")
         text_box.addWidget(ver_lbl)
         root.addLayout(text_box, stretch=1)
+
+        # Peso estimado de descarga de este paquete (si se conoce).
+        dl_size = int(upd.get("download_size") or 0)
+        if dl_size > 0:
+            size_lbl = QLabel(_format_size(dl_size))
+            size_lbl.setObjectName("sectionSub")
+            size_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            size_lbl.setToolTip(tr("details_download_size"))
+            root.addWidget(size_lbl)
 
         pkg_type_raw = upd.get("type", "unknown")
         if pkg_type_raw == "flatpak":
@@ -1251,7 +1260,8 @@ class UpdatesPage(QWidget):
         return tuple(sorted(
             (str(u.get("name", "")),
              str(u.get("type") or u.get("manager", "")),
-             str(u.get("new_version") or u.get("version", "")))
+             str(u.get("new_version") or u.get("version", "")),
+             int(u.get("download_size") or 0))
             for u in pending if isinstance(u, dict)
         ))
 
@@ -1518,8 +1528,15 @@ class UpdatesPage(QWidget):
 
     # Buttons / status
 
+    def _total_download_bytes(self) -> int:
+        return sum(int(u.get("download_size") or 0) for u in self._available)
+
     def _update_buttons(self):
         count = len(self._available)
+        total_dl = self._total_download_bytes()
+        label = tr("updates_download_improvements")
+        self._btn_install_all_bottom.setText(
+            f"{label} ({_format_size(total_dl)})" if count > 0 and total_dl > 0 else label)
         self._btn_install_all_bottom.setEnabled(
             count > 0 and not self._busy and not op_gate.tasks_active)
         if count == 0:
@@ -1537,7 +1554,7 @@ class UpdatesPage(QWidget):
 
     @Slot(str)
     def _on_append_output(self, text: str):
-        from PySide6.QtGui import QTextCursor, QTextCharFormat, QColor as _QColor
+        from PySide6.QtGui import QTextCursor, QTextCharFormat
         line = text if text else ""
         fmt = QTextCharFormat()
         if line.startswith("$ "):
@@ -1766,7 +1783,7 @@ class UpdatesPage(QWidget):
         if self._update_self_first():
             return
 
-        total_dl = sum(u.get("download_size", 0) for u in self._available)
+        total_dl = self._total_download_bytes()
         msg = tr("updates_confirm_all").format(n=len(self._available))
         if total_dl > 0:
             msg += tr("updates_confirm_dl").format(size=_format_size(total_dl))
